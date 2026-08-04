@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+
+import json
+import subprocess
+import sys
+from datetime import datetime
+
+
+def fail(message: str, details=None) -> None:
+    result = {
+        "verified": False,
+        "message": message,
+    }
+
+    if details is not None:
+        result["details"] = details
+
+    print(json.dumps(result, indent=2))
+    raise SystemExit(1)
+
+
+if len(sys.argv) not in (4, 5):
+    fail(
+        "Usage: verify-calendar-event "
+        "'<title>' '<expected start ISO>' '<expected end ISO>' "
+        "'[expected location]'"
+    )
+
+title = sys.argv[1]
+expected_start_raw = sys.argv[2]
+expected_end_raw = sys.argv[3]
+expected_location = sys.argv[4] if len(sys.argv) == 5 else None
+
+try:
+    expected_start = datetime.fromisoformat(expected_start_raw)
+    expected_end = datetime.fromisoformat(expected_end_raw)
+except ValueError as error:
+    fail(f"Invalid expected timestamp: {error}")
+
+javascript = r'''
+function safeValue(getter) {
+    try {
+        return getter();
+    } catch (_) {
+        return null;
+    }
+}
+
+function run(argv) {
+    const expectedTitle = argv[0];
+    const calendarApp = Application("Calendar");
+    const results = [];
+
+    const calendars = calendarApp.calendars();
+
+    for (const calendar of calendars) {
+        const calendarName = safeValue(() => calendar.name());
+        const events = calendar.events();
+
+        for (const event of events) {
+            const title = safeValue(() => event.summary());
+
+            if (title !== expectedTitle) {
+                continue;
+            }
+
+            const startDate = safeValue(() => event.startDate());
+            const endDate = safeValue(() => event.endDate());
+            const location = safeValue(() => event.location());
+            const uid = safeValue(() => event.uid());
+
+            results.push({
+                title: title,
+                start_date: startDate ? startDate.toISOString() : null,
+                end_date: endDate ? endDate.toISOString() : null,
+                location: location,
+                calendar: calendarName,
+                uid: uid
+            });
+        }
+    }
+
+    return JSON.stringify(results);
+}
+'''
+
+process = subprocess.run(
+    [
+        "osascript",
+        "-l",
+        "JavaScript",
+        "-e",
+        javascript,
+        title,
+    ],
+    capture_output=True,
+    text=True,
+)
+
+if process.returncode != 0:
+    fail(
+        "Could not read Calendar.",
+        process.stderr.strip() or process.stdout.strip(),
+    )
+
+try:
+    events = json.loads(process.stdout.strip() or "[]")
+except json.JSONDecodeError:
+    fail("Calendar returned unreadable data.", process.stdout.strip())
+
+if not events:
+    fail(f'No calendar event found with title "{title}".')
+
+matches = []
+
+for event in events:
+    start_raw = event.get("start_date")
+    end_raw = event.get("end_date")
+
+    if not start_raw or not end_raw:
+        continue
+
+    try:
+        actual_start = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+        actual_end = datetime.fromisoformat(end_raw.replace("Z", "+00:00"))
+    except ValueError:
+        continue
+
+    start_difference = abs(
+        (
+            actual_start.astimezone()
+            - expected_start.astimezone()
+        ).total_seconds()
+    )
+
+    end_difference = abs(
+        (
+            actual_end.astimezone()
+            - expected_end.astimezone()
+        ).total_seconds()
+    )
+
+    actual_location = (event.get("location") or "").strip()
+
+    location_matches = True
+
+    if expected_location:
+        normalized_expected = " ".join(
+            expected_location.lower().replace(",", " ").split()
+        )
+        normalized_actual = " ".join(
+            actual_location.lower().replace(",", " ").split()
+        )
+
+        location_matches = (
+            normalized_expected in normalized_actual
+            or normalized_actual in normalized_expected
+        )
+
+    candidate = {
+        **event,
+        "start_difference_seconds": start_difference,
+        "end_difference_seconds": end_difference,
+        "location_matches": location_matches,
+    }
+
+    matches.append(candidate)
+
+    if (
+        start_difference <= 90
+        and end_difference <= 90
+        and location_matches
+    ):
+        print(
+            json.dumps(
+                {
+                    "verified": True,
+                    "title": event["title"],
+                    "expected_start": expected_start.isoformat(),
+                    "actual_start": actual_start.astimezone().isoformat(),
+                    "expected_end": expected_end.isoformat(),
+                    "actual_end": actual_end.astimezone().isoformat(),
+                    "location": actual_location or None,
+                    "calendar": event.get("calendar"),
+                    "uid": event.get("uid"),
+                },
+                indent=2,
+            )
+        )
+        raise SystemExit(0)
+
+fail(
+    f'Event "{title}" exists, but its details do not match.',
+    matches,
+)

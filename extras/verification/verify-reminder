@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+
+import json
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+
+def fail(message: str, details=None) -> None:
+    result = {
+        "verified": False,
+        "message": message,
+    }
+
+    if details is not None:
+        result["details"] = details
+
+    print(json.dumps(result, indent=2))
+    raise SystemExit(1)
+
+
+if len(sys.argv) != 3:
+    fail(
+        "Usage: verify-reminder '<title>' '<expected ISO timestamp>'"
+    )
+
+title = sys.argv[1]
+expected_raw = sys.argv[2]
+
+try:
+    expected = datetime.fromisoformat(expected_raw)
+except ValueError as error:
+    fail(f"Invalid expected timestamp: {error}")
+
+javascript = r'''
+ObjC.import("Foundation");
+
+function run(argv) {
+    const expectedTitle = argv[0];
+    const remindersApp = Application("Reminders");
+    remindersApp.includeStandardAdditions = true;
+
+    const output = [];
+
+    const lists = remindersApp.lists();
+
+    for (const list of lists) {
+        const reminders = list.reminders();
+
+        for (const reminder of reminders) {
+            let name = null;
+            let dueDate = null;
+            let completed = null;
+            let listName = null;
+
+            try {
+                name = reminder.name();
+            } catch (_) {}
+
+            if (name !== expectedTitle) {
+                continue;
+            }
+
+            try {
+                const rawDueDate = reminder.dueDate();
+
+                if (rawDueDate) {
+                    dueDate = rawDueDate.toISOString();
+                }
+            } catch (_) {}
+
+            try {
+                completed = reminder.completed();
+            } catch (_) {}
+
+            try {
+                listName = list.name();
+            } catch (_) {}
+
+            output.push({
+                title: name,
+                due_date: dueDate,
+                completed: completed,
+                list: listName
+            });
+        }
+    }
+
+    return JSON.stringify(output);
+}
+'''
+
+process = subprocess.run(
+    [
+        "osascript",
+        "-l",
+        "JavaScript",
+        "-e",
+        javascript,
+        title,
+    ],
+    capture_output=True,
+    text=True,
+)
+
+if process.returncode != 0:
+    fail(
+        "Could not read Reminders.",
+        process.stderr.strip() or process.stdout.strip(),
+    )
+
+try:
+    reminders = json.loads(process.stdout.strip() or "[]")
+except json.JSONDecodeError:
+    fail("Reminders returned unreadable data.", process.stdout.strip())
+
+if not reminders:
+    fail(f'No reminder found with title "{title}".')
+
+candidates = []
+
+for reminder in reminders:
+    due_raw = reminder.get("due_date")
+
+    if not due_raw:
+        continue
+
+    try:
+        due = datetime.fromisoformat(due_raw.replace("Z", "+00:00"))
+    except ValueError:
+        continue
+
+    if expected.tzinfo is None:
+        expected_for_comparison = expected.astimezone()
+    else:
+        expected_for_comparison = expected
+
+    difference_seconds = abs(
+        (due.astimezone() - expected_for_comparison.astimezone()).total_seconds()
+    )
+
+    candidates.append(
+        {
+            **reminder,
+            "difference_seconds": difference_seconds,
+        }
+    )
+
+    if difference_seconds <= 90:
+        print(
+            json.dumps(
+                {
+                    "verified": True,
+                    "title": reminder["title"],
+                    "expected_at": expected_for_comparison.isoformat(),
+                    "actual_at": due.astimezone().isoformat(),
+                    "list": reminder.get("list"),
+                    "completed": reminder.get("completed"),
+                },
+                indent=2,
+            )
+        )
+        raise SystemExit(0)
+
+fail(
+    f'Reminder "{title}" exists, but its scheduled time does not match.',
+    candidates,
+)

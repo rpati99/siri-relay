@@ -1,0 +1,38 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+usage() {
+  echo 'Usage: open-maps-route "<destination>" [driving|transit|walking]' >&2
+  exit 1
+}
+
+[[ $# -ge 1 ]] || usage
+
+DESTINATION="$1"
+MODE="${2:-driving}"
+
+case "$MODE" in
+  driving) FLAG="d" ;;
+  transit) FLAG="r" ;;
+  walking) FLAG="w" ;;
+  *)
+    echo "Unsupported route mode: $MODE" >&2
+    exit 1
+    ;;
+esac
+
+ENCODED_DESTINATION="$(
+  python3 - "$DESTINATION" <<'PY'
+import sys
+from urllib.parse import quote
+
+print(quote(sys.argv[1], safe=""))
+PY
+)"
+
+URL="https://maps.apple.com/?daddr=${ENCODED_DESTINATION}&dirflg=${FLAG}"
+
+open "$URL"
+
+printf '%s\n' "$URL"

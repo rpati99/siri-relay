@@ -1,0 +1,85 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+  echo 'Usage: siri-relay-ask "your request"' >&2
+  exit 1
+fi
+
+REQUEST="$*"
+
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/siri-relay"
+ENV_FILE="$DATA_HOME/.env"
+LOCK_DIR="$DATA_HOME/siri-ui.lock"
+
+mkdir -p "$DATA_HOME"
+
+# Load the configuration as defaults only.
+# Explicit environment variables supplied by the user take priority.
+if [[ -f "$ENV_FILE" ]]; then
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+
+    key="${line%%=*}"
+    value="${line#*=}"
+
+    if ! printenv "$key" >/dev/null 2>&1; then
+      export "$key=$value"
+    fi
+  done < "$ENV_FILE"
+fi
+
+SIRI_DRY_RUN="${SIRI_DRY_RUN:-0}"
+SIRI_OPEN_DELAY="${SIRI_OPEN_DELAY:-1.2}"
+SIRI_PASTE_DELAY="${SIRI_PASTE_DELAY:-0.4}"
+SIRI_SETTLE_SECONDS="${SIRI_SETTLE_SECONDS:-8}"
+SIRI_LOCK_TIMEOUT_SECONDS="${SIRI_LOCK_TIMEOUT_SECONDS:-60}"
+
+# Let users inspect generated actions without opening Siri.
+if [[ "$SIRI_DRY_RUN" == "1" ]]; then
+  printf '[DRY RUN] %s\n' "$REQUEST"
+  exit 0
+fi
+
+# Prevent multiple requests from controlling the shared Siri UI at once.
+WAITED=0
+
+while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+  sleep 1
+  WAITED=$((WAITED + 1))
+
+  if (( WAITED >= SIRI_LOCK_TIMEOUT_SECONDS )); then
+    echo "Timed out waiting for the previous Siri request." >&2
+    echo "Remove this lock if no Siri process is running:" >&2
+    echo "  $LOCK_DIR" >&2
+    exit 1
+  fi
+done
+
+cleanup() {
+  rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+
+trap cleanup EXIT INT TERM
+
+printf '%s' "$REQUEST" | pbcopy
+
+osascript - "$SIRI_OPEN_DELAY" "$SIRI_PASTE_DELAY" <<'APPLESCRIPT'
+on run argv
+    set openDelay to item 1 of argv as real
+    set pasteDelay to item 2 of argv as real
+
+    tell application "System Events"
+        keystroke space using command down
+        delay openDelay
+        keystroke "v" using command down
+        delay pasteDelay
+        key code 36
+    end tell
+end run
+APPLESCRIPT
+
+# Siri has no dependable public completion signal, so keep the shared
+# UI locked briefly before allowing the next native action.
+sleep "$SIRI_SETTLE_SECONDS"

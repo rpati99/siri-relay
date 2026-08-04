@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+
+import json
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+DATA_HOME = Path(
+    os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))
+) / "siri-relay"
+PENDING_PATH = DATA_HOME / "pending.json"
+
+
+def read():
+    if not PENDING_PATH.exists():
+        return None
+
+    try:
+        return json.loads(PENDING_PATH.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def write(value):
+    PENDING_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PENDING_PATH.write_text(json.dumps(value, indent=2) + "\n")
+
+
+if len(sys.argv) < 2:
+    raise SystemExit("Usage: siri-relay-pending get | set '<json>' | clear")
+
+command = sys.argv[1]
+
+if command == "get":
+    print(json.dumps(read(), indent=2))
+elif command == "clear":
+    PENDING_PATH.unlink(missing_ok=True)
+    print("Pending action cleared.")
+elif command == "set":
+    if len(sys.argv) != 3:
+        raise SystemExit("Usage: siri-relay-pending set '<json>'")
+
+    value = json.loads(sys.argv[2])
+
+    if not isinstance(value, dict):
+        raise SystemExit("Pending action must be a JSON object.")
+
+    value["created_at"] = datetime.now().astimezone().isoformat(
+        timespec="seconds"
+    )
+    write(value)
+    print(json.dumps(value, indent=2))
+else:
+    raise SystemExit(f"Unknown command: {command}")

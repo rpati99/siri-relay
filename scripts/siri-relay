@@ -1,0 +1,12 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LOCAL_EXECUTOR="$SCRIPT_DIR/siri-relay-ask"
+
+if [[ -x "$LOCAL_EXECUTOR" ]]; then
+  exec "$LOCAL_EXECUTOR" "$@"
+fi
+
+exec siri-relay-ask "$@"

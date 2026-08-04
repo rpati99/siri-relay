@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+
+import json
+import sys
+from urllib.parse import parse_qs, urlparse
+
+if len(sys.argv) != 4:
+    print(json.dumps({
+        "verified": False,
+        "message": (
+            "Usage: verify-maps-route "
+            "'<maps URL>' '<expected destination>' '<expected mode>'"
+        )
+    }, indent=2))
+    raise SystemExit(1)
+
+url = sys.argv[1]
+expected_destination = sys.argv[2].strip()
+expected_mode = sys.argv[3].strip().lower()
+
+mode_flags = {
+    "driving": "d",
+    "transit": "r",
+    "walking": "w",
+}
+
+expected_flag = mode_flags.get(expected_mode)
+
+if expected_flag is None:
+    print(json.dumps({
+        "verified": False,
+        "message": f"Unsupported expected mode: {expected_mode}"
+    }, indent=2))
+    raise SystemExit(1)
+
+parsed = urlparse(url)
+params = parse_qs(parsed.query)
+
+actual_destination = params.get("daddr", [None])[0]
+actual_flag = params.get("dirflg", [None])[0]
+
+verified = (
+    parsed.netloc == "maps.apple.com"
+    and actual_destination == expected_destination
+    and actual_flag == expected_flag
+)
+
+result = {
+    "verified": verified,
+    "destination": actual_destination,
+    "route_mode": expected_mode if actual_flag == expected_flag else None,
+    "maps_url": url,
+}
+
+if not verified:
+    result["expected_destination"] = expected_destination
+    result["expected_mode"] = expected_mode
+
+print(json.dumps(result, indent=2))
+raise SystemExit(0 if verified else 1)
