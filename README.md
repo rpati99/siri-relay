@@ -1,9 +1,9 @@
 # Siri Relay
 
-A reasoning and execution layer that adds native Siri workflows to OpenCode.
+A reasoning and execution layer that adds native SiriAI workflows to OpenCode.
 
 OpenCode handles intent resolution, calculations, dependency planning,
-routing, and serialized execution. Siri remains the native execution layer on
+routing, and serialized execution. SiriAI remains the native execution layer on
 the Apple device.
 
 ## Status
@@ -25,7 +25,7 @@ Intent resolution + context + calculations
 Dependency-ordered atomic actions
     ↓
 Executor routing
-    ├── Type to Siri through AppleScript
+    ├── Type to SiriAI through AppleScript
     ├── Apple Maps URL
     ├── Local state helper
     └── Experimental iPhone bridge
@@ -33,7 +33,7 @@ Executor routing
 Native Apple apps
 </pre>
 
-A compound request is not sent to Siri as one overloaded prompt.
+A compound request is not sent to SiriAI as one overloaded prompt.
 
 For example:
 
@@ -47,7 +47,7 @@ For example:
         ↓
     create Reminder
 
-OpenCode carries request context and dependencies between steps. Siri receives
+OpenCode carries request context and dependencies between steps. SiriAI receives
 one precise native action at a time.
 
 ## Requirements
@@ -121,7 +121,7 @@ Explicit environment variables take priority over values stored in `.env`.
 
 ## Why execution is serialized
 
-Type to Siri is a shared UI surface. Sending multiple actions simultaneously
+Type to SiriAI is a shared UI surface. Sending multiple actions simultaneously
 can cause overlapping input or duplicate submissions.
 
 The executor therefore uses a local UI lock and releases it only after the
@@ -194,7 +194,7 @@ Use dry-run mode before testing unfamiliar generated instructions.
 
 ## Known limitations
 
-- Siri does not provide a dependable public completion callback.
+- SiriAI does not provide a dependable public completion callback.
 - UI automation depends on macOS Accessibility permission.
 - Type to Siri timing may require local configuration adjustments.
 - The iPhone bridge is experimental.
