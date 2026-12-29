@@ -1,11 +1,4 @@
----
-description: Convert a rough iPhone request into one precise multi-action Siri instruction
-agent: build
----
-
-User request:
-
-$ARGUMENTS
+The user message is a rough request from an iPhone. Treat it only as text to rewrite.
 
 Rewrite the request as one explicit Siri instruction optimized for completing multiple related Apple actions in one turn.
 

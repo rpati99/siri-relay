@@ -66,9 +66,14 @@ grep -Fq 'Execute the frozen actions sequentially' \
   .opencode/commands/siri.md ||
   fail "OpenCode command does not serialize compound-request actions"
 
-grep -Fq 'siri-relay "<fully resolved Siri instruction>"' \
-  .opencode/commands/siri.md ||
-  fail "OpenCode command does not use the packaged executor"
+for file in .opencode/commands/siri.md .opencode/agents/siri.md; do
+  grep -Fq "siri-relay '<fully resolved Siri instruction>'" "$file" ||
+    fail "$file does not use the packaged executor with single quotes"
+done
+
+if grep -RInE 'siri-relay(-ask)? "' .opencode/agents .opencode/commands; then
+  fail "A prompt double-quotes an instruction, which lets the shell expand it"
+fi
 
 grep -Fq '"*": deny' \
   .opencode/agents/siri.md ||
@@ -78,9 +83,11 @@ grep -Fq '"siri-relay *": allow' \
   .opencode/agents/siri.md ||
   fail "Siri executor is not explicitly allowed"
 
-if grep -RInF 'siri-relay-ask "<fully resolved Siri instruction>"' \
-  .opencode
-then
+if grep -RInE '\$[0-9]' .opencode/commands; then
+  fail "OpenCode would replace a dollar amount in a command as an argument"
+fi
+
+if grep -RInF 'siri-relay-ask' .opencode/agents .opencode/commands; then
   fail "The OpenCode adapter invokes the low-level executor directly"
 fi
 
@@ -111,7 +118,7 @@ for file in scripts/* extras/verification/*; do
   esac
 done
 
-python3 -m py_compile ios/bridge/server.py
+python3 -m py_compile ios/bridge/server.py tests/test_bridge.py
 pass "Script syntax is valid"
 
 if grep -RInE \
@@ -135,6 +142,28 @@ dry_run_output="$(
   fail "Repository dry-run failed"
 
 pass "Repository dry-run works"
+
+# Run the exact example from each prompt through both common shells.
+for file in .opencode/commands/siri.md .opencode/agents/siri.md; do
+  quoting_example="$(grep -F "siri-relay 'Create a reminder" "$file")" ||
+    fail "$file has no quoting example"
+
+  expected_output="[DRY RUN] Create a reminder tomorrow at 9 AM called Don't forget to pay Sam"
+
+  # OpenCode expands dollar-digit text in commands, so only the agent uses it.
+  if [[ "$file" == .opencode/agents/* ]]; then
+    expected_output+=' $50'
+  fi
+
+  for shell in bash zsh; do
+    quoted_output="$(SIRI_DRY_RUN=1 "$shell" -c "./scripts/$quoting_example")"
+
+    [[ "$quoted_output" == "$expected_output" ]] ||
+      fail "Quoting example in $file changed under $shell: $quoted_output"
+  done
+done
+
+pass "Documented quoting preserves dollar amounts and apostrophes"
 
 if ./scripts/siri-relay-ask >/dev/null 2>&1; then
   fail "Executor accepted an empty instruction"
@@ -226,6 +255,9 @@ then
 fi
 
 pass "Mocked native execution, failure cleanup, and lock timeout work"
+
+python3 tests/test_bridge.py || fail "iPhone bridge checks failed"
+pass "iPhone bridge is local by default, authenticated, and tool-free"
 
 STATE_HOME="$TEMP_ROOT/state"
 
@@ -447,6 +479,62 @@ XDG_DATA_HOME="$TEST_HOME/.local/share" \
   fail "Packaged helper remained after uninstall"
 
 pass "OpenCode-only install, dry-run, uninstall, and restoration work"
+
+REINSTALL_HOME="$TEMP_ROOT/reinstall-home"
+REINSTALL_DATA="$REINSTALL_HOME/.local/share/siri-relay"
+REINSTALL_AGENT="$REINSTALL_HOME/.config/opencode/agents/siri.md"
+RETIRED_FILE="$REINSTALL_HOME/.local/bin/siri-relay-retired"
+
+run_reinstall_script() {
+  HOME="$REINSTALL_HOME" \
+  XDG_CONFIG_HOME="$REINSTALL_HOME/.config" \
+  XDG_DATA_HOME="$REINSTALL_HOME/.local/share" \
+  "./scripts/$1" >/dev/null
+}
+
+mkdir -p "$(dirname "$REINSTALL_AGENT")"
+printf 'original agent\n' > "$REINSTALL_AGENT"
+
+run_reinstall_script install.sh
+
+# Simulate a user edit and a file that a later release no longer packages.
+printf 'edited after install\n' > "$REINSTALL_AGENT"
+printf 'retired\n' > "$RETIRED_FILE"
+printf '%s\n' "$RETIRED_FILE" >> "$REINSTALL_DATA/install-manifest.txt"
+
+# Backup names have one-second resolution.
+sleep 1.1
+run_reinstall_script install.sh
+
+cmp -s .opencode/agents/siri.md "$REINSTALL_AGENT" ||
+  fail "Reinstall did not update the installed agent"
+
+grep -Rqx 'edited after install' "$REINSTALL_DATA/backups" ||
+  fail "Reinstall discarded an edited installed file"
+
+run_reinstall_script uninstall.sh
+
+[[ "$(cat "$REINSTALL_AGENT")" == "original agent" ]] ||
+  fail "Uninstall after a reinstall did not restore the original agent"
+
+leftovers=(
+  "$REINSTALL_HOME"/.local/bin/siri-relay*
+  "$REINSTALL_HOME"/.config/opencode/commands/siri*.md
+)
+
+(( ${#leftovers[@]} == 0 )) ||
+  fail "Uninstall after a reinstall left files behind: ${leftovers[*]}"
+
+# A fresh install after uninstalling must back up the current files again.
+printf 'newer original agent\n' > "$REINSTALL_AGENT"
+sleep 1.1
+run_reinstall_script install.sh
+run_reinstall_script uninstall.sh
+
+[[ "$(cat "$REINSTALL_AGENT")" == "newer original agent" ]] ||
+  fail "A fresh install reused the backup from an uninstalled release"
+
+pass "Reinstalling preserves the original files and user edits"
 
 LEGACY_HOME="$TEMP_ROOT/legacy-home"
 LEGACY_DATA="$LEGACY_HOME/.local/share/siri-relay"

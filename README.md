@@ -155,8 +155,19 @@ Runtime configuration and backups are preserved.
 
 The iPhone Shortcut and local Python bridge are experimental.
 
-The bridge requires an `IPHONE_SIRI_TOKEN` environment variable. Never commit
-the real token or the local `.env` file.
+The bridge requires OpenCode 2 and an `IPHONE_SIRI_TOKEN` environment variable.
+Never commit the real token or the local `.env` file.
+
+    export IPHONE_SIRI_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    python3 ios/bridge/server.py
+
+It listens on `127.0.0.1:5050`, so only this Mac can reach it by default. To
+reach it from an iPhone, put a private HTTPS proxy such as Tailscale Serve in
+front of it. Setting `IOS_BRIDGE_HOST` to a network address also works, but
+sends the token and requests unencrypted. `IOS_BRIDGE_PORT` changes the port.
+
+The bridge runs OpenCode with an agent that has no tools, so a request can only
+produce text for Siri.
 
 See the `ios/` directory for the experimental implementation.
 

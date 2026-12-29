@@ -10,7 +10,9 @@ DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/siri-relay"
 
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP_HOME="$DATA_HOME/backups/$TIMESTAMP"
+REPLACED_HOME="$DATA_HOME/backups/$TIMESTAMP-replaced"
 MANIFEST="$DATA_HOME/install-manifest.txt"
+LAST_BACKUP_FILE="$DATA_HOME/last-backup"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "Siri Relay currently supports macOS only."
@@ -31,6 +33,16 @@ for file in "${required_files[@]}"; do
   fi
 done
 
+# A manifest means Siri Relay is already installed. Keep using the backup from
+# the first install, because it holds the files that uninstall must restore.
+if [[ -f "$MANIFEST" && -f "$LAST_BACKUP_FILE" ]]; then
+  previous_backup="$(cat "$LAST_BACKUP_FILE")"
+
+  if [[ -n "$previous_backup" && -d "$previous_backup" ]]; then
+    BACKUP_HOME="$previous_backup"
+  fi
+fi
+
 mkdir -p \
   "$OPENCODE_HOME/agents" \
   "$OPENCODE_HOME/commands" \
@@ -41,24 +53,42 @@ mkdir -p \
 backup_file() {
   local existing="$1"
   local relative="$2"
+  local source="$3"
+  local target="$BACKUP_HOME/$relative"
 
-  if [[ -f "$existing" ]]; then
-    mkdir -p "$BACKUP_HOME/$(dirname "$relative")"
-    cp "$existing" "$BACKUP_HOME/$relative"
-    echo "Backed up: $existing"
+  [[ -f "$existing" ]] || return 0
+
+  # Files from an earlier install are not originals. Save changed copies
+  # separately so uninstall never restores them.
+  if [[ -f "$MANIFEST" ]] && grep -Fxq -- "$existing" "$MANIFEST"; then
+    if cmp -s "$existing" "$source"; then
+      return 0
+    fi
+
+    target="$REPLACED_HOME/$relative"
   fi
+
+  mkdir -p "$(dirname "$target")"
+  cp "$existing" "$target"
+  echo "Backed up: $existing"
 }
 
 backup_file \
   "$OPENCODE_HOME/agents/siri.md" \
-  "opencode/agents/siri.md"
+  "opencode/agents/siri.md" \
+  "$ROOT/.opencode/agents/siri.md"
+
+destinations=("$OPENCODE_HOME/agents/siri.md")
 
 for command in "$ROOT"/.opencode/commands/*.md; do
   [[ -f "$command" ]] || continue
 
   backup_file \
     "$OPENCODE_HOME/commands/$(basename "$command")" \
-    "opencode/commands/$(basename "$command")"
+    "opencode/commands/$(basename "$command")" \
+    "$command"
+
+  destinations+=("$OPENCODE_HOME/commands/$(basename "$command")")
 done
 
 for executable in "$ROOT"/scripts/siri-relay*; do
@@ -66,16 +96,30 @@ for executable in "$ROOT"/scripts/siri-relay*; do
 
   backup_file \
     "$BIN_HOME/$(basename "$executable")" \
-    "bin/$(basename "$executable")"
+    "bin/$(basename "$executable")" \
+    "$executable"
+
+  destinations+=("$BIN_HOME/$(basename "$executable")")
 done
 
-: > "$MANIFEST"
+# Record the backup and every destination before replacing anything, so an
+# interrupted install can be repeated or uninstalled safely. Earlier entries
+# are kept so uninstall also removes files that are no longer packaged.
+printf '%s\n' "$BACKUP_HOME" > "$LAST_BACKUP_FILE"
+
+{
+  if [[ -f "$MANIFEST" ]]; then
+    cat "$MANIFEST"
+  fi
+
+  printf '%s\n' "${destinations[@]}"
+} | sort -u > "$MANIFEST.tmp"
+
+mv "$MANIFEST.tmp" "$MANIFEST"
 
 install -m 0644 \
   "$ROOT/.opencode/agents/siri.md" \
   "$OPENCODE_HOME/agents/siri.md"
-
-echo "$OPENCODE_HOME/agents/siri.md" >> "$MANIFEST"
 
 for command in "$ROOT"/.opencode/commands/*.md; do
   [[ -f "$command" ]] || continue
@@ -83,7 +127,6 @@ for command in "$ROOT"/.opencode/commands/*.md; do
   destination="$OPENCODE_HOME/commands/$(basename "$command")"
 
   install -m 0644 "$command" "$destination"
-  echo "$destination" >> "$MANIFEST"
 done
 
 for executable in "$ROOT"/scripts/siri-relay*; do
@@ -92,7 +135,6 @@ for executable in "$ROOT"/scripts/siri-relay*; do
   destination="$BIN_HOME/$(basename "$executable")"
 
   install -m 0755 "$executable" "$destination"
-  echo "$destination" >> "$MANIFEST"
 done
 
 if [[ ! -f "$DATA_HOME/.env" ]]; then
@@ -103,8 +145,6 @@ else
   echo "Preserved existing configuration: $DATA_HOME/.env"
 fi
 
-printf '%s\n' "$BACKUP_HOME" > "$DATA_HOME/last-backup"
-
 echo
 echo "Siri Relay installed successfully."
 echo
@@ -114,8 +154,15 @@ echo
 echo "Installed executables into:"
 echo "  $BIN_HOME"
 echo
-echo "Backups were saved to:"
+echo "Files that existed before installation are backed up in:"
 echo "  $BACKUP_HOME"
+
+if [[ -d "$REPLACED_HOME" ]]; then
+  echo
+  echo "Replaced files from the previous Siri Relay install were saved to:"
+  echo "  $REPLACED_HOME"
+fi
+
 echo
 echo "Make sure this is in your PATH:"
 echo '  export PATH="$HOME/.local/bin:$PATH"'

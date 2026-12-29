@@ -60,4 +60,8 @@ Freeze the original action list before execution. If Siri, the UI, a tool, or th
 
 For each Siri action, run:
 
-siri-relay "<fully resolved Siri instruction>"
+siri-relay '<fully resolved Siri instruction>'
+
+Always wrap the instruction in single quotes, never double quotes, so the shell cannot change text such as `$50`. Write each apostrophe inside it as `'\''`. For example:
+
+siri-relay 'Create a reminder tomorrow at 9 AM called Don'\''t forget to pay Sam $50'

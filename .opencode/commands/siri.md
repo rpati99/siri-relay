@@ -29,7 +29,11 @@ For Calendar creation with a duration:
 
 For each action, run:
 
-siri-relay "<fully resolved Siri instruction>"
+siri-relay '<fully resolved Siri instruction>'
+
+Always wrap the instruction in single quotes, never double quotes, so the shell cannot change dollar amounts or other special characters. Write each apostrophe inside it as `'\''`. For example:
+
+siri-relay 'Create a reminder tomorrow at 9 AM called Don'\''t forget to pay Sam'
 
 A successful exit means the instruction was sent. Output such as `[DRY RUN] ...` is also successful and must not trigger diagnostics or change the frozen action list.
 

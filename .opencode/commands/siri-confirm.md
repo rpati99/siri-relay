@@ -17,7 +17,10 @@ If a pending action exists:
 2. Display the recipient and exact message one final time.
 3. Run:
 
-   siri-relay "<stored siri_instruction>"
+   siri-relay '<stored siri_instruction>'
+
+   Always use single quotes, never double quotes, so the shell cannot change
+   dollar amounts or other special characters. Write each apostrophe inside it as `'\''`.
 
 4. After the command is successfully invoked, run:
 
