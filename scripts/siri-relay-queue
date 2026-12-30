@@ -1,0 +1,1115 @@
+#!/usr/bin/env python3
+"""Plan store, runner, and dead queue for native Siri actions."""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
+
+DATA_HOME = Path(
+    os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))
+) / "siri-relay"
+DB_PATH = DATA_HOME / "queue.db"
+RUNNER_LOCK_PATH = DATA_HOME / "queue-runner.lock"
+
+SCHEMA_VERSION = 1
+HOUR = 3600
+EXPIRE_SECONDS = 24 * HOUR
+KEEP_SECONDS = 30 * 24 * HOUR
+STALE_RETRY_SECONDS = HOUR
+REPEAT_PLAN_SECONDS = 120
+
+# OpenCode moves a shell command to the background after two minutes. Stop
+# starting actions early enough for the last one to finish within that.
+RUN_SECONDS = int(os.environ.get("SIRI_QUEUE_RUN_SECONDS") or "45")
+STARTED = time.monotonic()
+RUNNER_LOCK_SECONDS = 30
+
+APPROVAL_SECONDS = 40
+
+# siri-relay-mcp sets this. Its agents have tools instead of slash commands.
+IS_MCP = os.environ.get("SIRI_QUEUE_CLIENT") == "mcp"
+
+# siri-relay-ask exits with this when it never got the Siri UI, so nothing was
+# typed and trying again is safe.
+EXIT_UI_BUSY = 75
+MAX_ATTEMPTS = 3
+
+# siri-relay-ask exits with this when Siri is off or cannot be opened. Nothing was
+# typed, and every other action would fail the same way.
+EXIT_NOT_READY = 78
+
+# Every other type waits for the user, including types nobody has thought of.
+SAFE_TYPES = {
+    "alarm.set",
+    "app.open",
+    "calendar.create",
+    "calendar.update",
+    "draft.create",
+    "file.open",
+    "info.query",
+    "maps.open",
+    "media.control",
+    "note.append",
+    "note.create",
+    "reminder.create",
+    "reminder.update",
+    "system.adjust",
+    "timer.start",
+}
+
+# A second check for risky actions that were labelled with a safe type.
+RISKY_OPENING = re.compile(
+    r"^\W*(please\s+)?(send|text|message|email|e-mail|reply|call|facetime|"
+    r"delete|remove|erase|clear|buy|purchase|order|pay|post|publish|submit|"
+    r"share|unlock|disable)\b",
+    re.IGNORECASE,
+)
+
+# "system.adjust" is easy to misuse as a label for any setting, so an action of that
+# type runs unasked only if it is about one of these and nothing else.
+SMALL_ADJUSTMENT = re.compile(
+    r"\b(volume|brightness|appearance|(dark|light) mode|mute|unmute)\b", re.IGNORECASE
+)
+SEVERAL_REQUESTS = re.compile(r"\b(and|then|also)\b|[;,\n]|\.\s", re.IGNORECASE)
+
+# Siri ignores or misreads event durations, so events need an explicit end time.
+# "in 20 minutes" and "15 minutes before" are not durations.
+EVENT_DURATION = re.compile(
+    r"(?<!\bin )\b(\d+|an?|half an|one|two|three)[\s-]*(minute|min|hour|hr)s?\b"
+    r"(?!\s+(before|earlier|prior|ahead|in advance|after|later|from now|"
+    r"alert|reminder|warning|notice))",
+    re.IGNORECASE,
+)
+EVENT_START_AND_END = re.compile(r"\bfrom\b.+\b(to|until)\b", re.IGNORECASE | re.DOTALL)
+
+# A weekday directly followed by a date, such as "Friday, January 1, 2027".
+WEEKDAY_AND_DATE = re.compile(
+    r"\b(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|"
+    r"fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b[.,]?\s+"
+    r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+    r"sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+"
+    r"(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4})\b)?",
+    re.IGNORECASE,
+)
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+MONTHS = (
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"
+)
+# These always mean a coming date, so a date without a year can be checked too.
+DATED_TYPES = {"alarm.set", "calendar.create", "reminder.create"}
+
+ACTION_KEYS = {"type", "instruction", "recipient", "message", "depends_on"}
+
+USAGE = """Usage:
+  siri-relay-queue add '<plan-json>'   Save a plan and run it (- reads stdin)
+  siri-relay-queue run <request>       Continue a request's queued actions
+  siri-relay-queue list                Show the queue, dead queue, and history
+  siri-relay-queue approve <id>        Ask the user in a macOS dialog
+  siri-relay-queue confirm <id>...     Approve waiting actions
+  siri-relay-queue retry <id>...       Revive dead actions
+  siri-relay-queue cancel <id>...      Discard actions that were not sent
+  siri-relay-queue mark-sent <id>...   Record that an unclear action did happen
+
+Plan: {"actions": [{"type": "...", "instruction": "...", "recipient": "...",
+       "message": "...", "depends_on": [1]}], "allow_duplicates": false}
+depends_on lists positions of earlier actions in the plan, starting at 1."""
+
+
+class QueueError(Exception):
+    pass
+
+
+# --- Configuration and storage -------------------------------------------
+
+
+def is_dry_run():
+    """Match siri-relay-ask: .env is a default, the environment wins."""
+    if "SIRI_DRY_RUN" in os.environ:
+        return os.environ["SIRI_DRY_RUN"] == "1"
+
+    try:
+        lines = (DATA_HOME / ".env").read_text().splitlines()
+    except OSError:
+        return False
+
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator and key == "SIRI_DRY_RUN":
+            return value == "1"
+
+    return False
+
+
+def connect(path):
+    db = sqlite3.connect(str(path), timeout=10, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    # Overwrite deleted message text instead of leaving it in free pages.
+    db.execute("PRAGMA secure_delete = ON")
+    return db
+
+
+def open_store(dry_run):
+    # The database holds message text, so keep it private to this user.
+    os.umask(0o077)
+    DATA_HOME.mkdir(parents=True, exist_ok=True)
+
+    if dry_run:
+        # Work on a throwaway copy so a dry run never changes real state.
+        db = connect(":memory:")
+        if DB_PATH.exists():
+            source = connect(DB_PATH)
+            source.backup(db)
+            source.close()
+    else:
+        db = connect(DB_PATH)
+
+    with Transaction(db):
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+
+        if version > SCHEMA_VERSION:
+            raise QueueError("The queue was created by a newer Siri Relay version.")
+
+        if version == 0:
+            create_schema(db)
+
+    return db
+
+
+def create_schema(db):
+    # AUTOINCREMENT keeps numbers unique forever, so an old number can never
+    # confirm a newer action.
+    db.execute(
+        """CREATE TABLE requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fingerprint TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )"""
+    )
+    db.execute(
+        """CREATE TABLE actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+            type TEXT NOT NULL,
+            instruction TEXT NOT NULL,
+            recipient TEXT,
+            message TEXT,
+            risky INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (state IN
+                ('queued', 'waiting', 'running', 'sent', 'dead', 'cancelled')),
+            reason TEXT CHECK (reason IN
+                ('failed', 'unknown', 'blocked', 'expired')),
+            error TEXT,
+            maybe_sent INTEGER NOT NULL DEFAULT 0,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            CHECK ((state = 'dead') = (reason IS NOT NULL))
+        )"""
+    )
+    db.execute(
+        """CREATE TABLE dependencies (
+            action_id INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE,
+            depends_on INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE,
+            PRIMARY KEY (action_id, depends_on)
+        )"""
+    )
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+class Transaction:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        self.db.execute("BEGIN IMMEDIATE")
+
+    def __exit__(self, error_type, *_):
+        self.db.execute("COMMIT" if error_type is None else "ROLLBACK")
+
+
+# --- State changes (call these inside a transaction) ----------------------
+
+
+def get_action(db, action_id):
+    action = db.execute("SELECT * FROM actions WHERE id = ?", (action_id,)).fetchone()
+
+    if action is None:
+        raise QueueError(f"There is no action #{action_id}.")
+
+    return action
+
+
+def set_state(db, action_id, state, reason=None, error=None):
+    db.execute(
+        "UPDATE actions SET state = ?, reason = ?, error = ?, updated_at = ? "
+        "WHERE id = ?",
+        (state, reason, error, time.time(), action_id),
+    )
+
+
+def block_dependents(db):
+    """Move unsent actions to the dead queue when something they need is dead."""
+    while db.execute(
+        """UPDATE actions SET state = 'dead', reason = 'blocked', updated_at = ?
+           WHERE state IN ('queued', 'waiting') AND id IN (
+               SELECT d.action_id FROM dependencies d
+               JOIN actions parent ON parent.id = d.depends_on
+               WHERE parent.state = 'dead')""",
+        (time.time(),),
+    ).rowcount:
+        pass
+
+
+def revive(db, action):
+    """Requeue a dead action, asking again unless it is safe, fresh, and unsent."""
+    now = time.time()
+    must_ask = (
+        action["risky"]
+        or action["maybe_sent"]
+        or now - action["created_at"] > STALE_RETRY_SECONDS
+    )
+    set_state(db, action["id"], "waiting" if must_ask else "queued")
+    db.execute(
+        "UPDATE actions SET attempts = 0, expires_at = ? WHERE id = ?",
+        (now + EXPIRE_SECONDS, action["id"]),
+    )
+
+
+def revive_unblocked(db, request_id):
+    while True:
+        unblocked = db.execute(
+            """SELECT * FROM actions a
+               WHERE request_id = ? AND state = 'dead' AND reason = 'blocked'
+               AND NOT EXISTS (
+                   SELECT 1 FROM dependencies d
+                   JOIN actions parent ON parent.id = d.depends_on
+                   WHERE d.action_id = a.id
+                   AND parent.state IN ('dead', 'cancelled'))""",
+            (request_id,),
+        ).fetchall()
+
+        if not unblocked:
+            return
+
+        for action in unblocked:
+            revive(db, action)
+
+
+def sweep(db):
+    """Expire old unsent actions and delete finished requests."""
+    now = time.time()
+    db.execute(
+        "UPDATE actions SET state = 'dead', reason = 'expired', updated_at = ? "
+        "WHERE state IN ('queued', 'waiting') AND expires_at < ?",
+        (now, now),
+    )
+    block_dependents(db)
+    db.execute(
+        """DELETE FROM requests WHERE NOT EXISTS (
+               SELECT 1 FROM actions a WHERE a.request_id = requests.id
+               AND (a.state IN ('queued', 'waiting', 'running')
+                    OR a.updated_at >= ?))""",
+        (now - KEEP_SECONDS,),
+    )
+
+
+# --- Planning -------------------------------------------------------------
+
+
+def parse_plan(raw_plan):
+    try:
+        plan = json.loads(raw_plan)
+    except json.JSONDecodeError as error:
+        raise QueueError(f"Invalid plan JSON: {error}")
+
+    if not isinstance(plan, dict) or not isinstance(plan.get("actions"), list):
+        raise QueueError('The plan must be an object with an "actions" list.')
+
+    unknown = set(plan) - {"actions", "allow_duplicates"}
+    if unknown:
+        raise QueueError(f"Unknown plan fields: {', '.join(sorted(unknown))}")
+
+    allow_duplicates = plan.get("allow_duplicates", False)
+    if not isinstance(allow_duplicates, bool):
+        raise QueueError("allow_duplicates must be true or false.")
+
+    if not plan["actions"]:
+        raise QueueError("The plan has no actions.")
+
+    actions = [
+        parse_action(position, action)
+        for position, action in enumerate(plan["actions"], start=1)
+    ]
+    return actions, allow_duplicates
+
+
+def parse_action(position, action):
+    where = f"Action {position}"
+
+    if not isinstance(action, dict):
+        raise QueueError(f"{where} must be an object.")
+
+    # Reject typos: a misspelled depends_on would silently change the order.
+    unknown = set(action) - ACTION_KEYS
+    if unknown:
+        raise QueueError(f"{where} has unknown fields: {', '.join(sorted(unknown))}")
+
+    parsed = {}
+
+    for key in ("type", "instruction", "recipient", "message"):
+        value = action.get(key)
+        required = key in ("type", "instruction")
+
+        # Models often fill unused optional fields with an empty string.
+        if not required and (value is None or value == ""):
+            parsed[key] = None
+        elif isinstance(value, str) and value.strip() and "\0" not in value:
+            parsed[key] = value.strip()
+        else:
+            raise QueueError(f"{where} needs {key} to be non-empty text.")
+
+    parsed["type"] = parsed["type"].lower()
+
+    if (
+        parsed["type"] == "calendar.create"
+        and EVENT_DURATION.search(parsed["instruction"])
+        and not EVENT_START_AND_END.search(parsed["instruction"])
+    ):
+        raise QueueError(
+            f"{where} gives a duration. Calculate the end time and write "
+            '"from <start time> to <end time>" instead. Nothing was added.'
+        )
+
+    if parsed["type"] in DATED_TYPES:
+        problem = wrong_weekday(parsed["instruction"])
+        if problem:
+            raise QueueError(f"{where} {problem} Nothing was added.")
+
+    depends_on = action.get("depends_on") or []
+
+    if not isinstance(depends_on, list) or not all(
+        type(item) is int and 1 <= item < position for item in depends_on
+    ):
+        raise QueueError(f"{where} can only depend on earlier action positions.")
+
+    parsed["depends_on"] = sorted(set(depends_on))
+    return parsed
+
+
+def wrong_weekday(instruction):
+    """Explain a weekday that does not match its date, or return None."""
+    today = date.today()
+
+    for match in WEEKDAY_AND_DATE.finditer(instruction):
+        weekday, month_name, day, year = match.groups()
+        month = MONTHS.index(month_name[:3].lower()) + 1
+        actual = None
+
+        # Without a year it is the next such date. February 29 can be years away.
+        for candidate in [int(year)] if year else range(today.year, today.year + 9):
+            try:
+                found = date(candidate, month, int(day))
+            except ValueError:
+                continue
+            if year or found >= today:
+                actual = found
+                break
+
+        if actual is None:
+            return f'says "{match.group()}", which is not a real date.'
+
+        if WEEKDAYS[actual.weekday()] != weekday[:3].lower():
+            return (
+                f'says "{match.group()}", but {actual:%B} {actual.day}, {actual.year} '
+                f"is a {actual:%A}. Check which one the user meant."
+            )
+
+    return None
+
+
+def remove_duplicates(actions):
+    """Keep the first of identical actions and repoint dependencies at it."""
+    kept, seen, new_position, skipped = [], {}, {}, []
+
+    for position, action in enumerate(actions, start=1):
+        key = (
+            action["type"],
+            " ".join(action["instruction"].split()).casefold(),
+            (action["recipient"] or "").casefold(),
+            action["message"] or "",
+        )
+
+        if key in seen:
+            new_position[position] = seen[key]
+            skipped.append(action)
+            continue
+
+        dependencies = sorted({new_position[item] for item in action["depends_on"]})
+        kept.append({**action, "depends_on": dependencies})
+        seen[key] = new_position[position] = len(kept)
+
+    return kept, skipped
+
+
+def is_risky(action):
+    instruction = action["instruction"]
+
+    if action["type"] not in SAFE_TYPES or RISKY_OPENING.match(instruction):
+        return True
+
+    return action["type"] == "system.adjust" and (
+        not SMALL_ADJUSTMENT.search(instruction)
+        or bool(SEVERAL_REQUESTS.search(instruction))
+    )
+
+
+def refuse_repeated_plan(db, fingerprint):
+    """Catch a caller that submits the same plan again after losing the reply."""
+    now = time.time()
+    repeated = db.execute(
+        """SELECT id, created_at FROM requests r
+           WHERE fingerprint = ? AND created_at > ?
+           AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.request_id = r.id
+                           AND a.state IN ('dead', 'cancelled'))
+           ORDER BY id DESC LIMIT 1""",
+        (fingerprint, now - REPEAT_PLAN_SECONDS),
+    ).fetchone()
+
+    if repeated:
+        raise QueueError(
+            f"This plan was already added {int(now - repeated['created_at'])} "
+            f"seconds ago as request {repeated['id']}. Nothing was added.\n"
+            "Use allow_duplicates only if the user asked for another copy."
+        )
+
+
+def add_plan(db, raw_plan):
+    actions, allow_duplicates = parse_plan(raw_plan)
+    skipped = []
+
+    if not allow_duplicates:
+        actions, skipped = remove_duplicates(actions)
+
+    fingerprint = hashlib.sha256(
+        json.dumps(actions, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+    with Transaction(db):
+        if not allow_duplicates:
+            refuse_repeated_plan(db, fingerprint)
+
+        now = time.time()
+        request_id = db.execute(
+            "INSERT INTO requests (fingerprint, created_at) VALUES (?, ?)",
+            (fingerprint, now),
+        ).lastrowid
+        ids = []
+
+        for action in actions:
+            risky = is_risky(action)
+            action_id = db.execute(
+                """INSERT INTO actions (request_id, type, instruction, recipient,
+                       message, risky, state, created_at, updated_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    request_id,
+                    action["type"],
+                    action["instruction"],
+                    action["recipient"],
+                    action["message"],
+                    int(risky),
+                    "waiting" if risky else "queued",
+                    now,
+                    now,
+                    now + EXPIRE_SECONDS,
+                ),
+            ).lastrowid
+            ids.append(action_id)
+            db.executemany(
+                "INSERT INTO dependencies VALUES (?, ?)",
+                [(action_id, ids[item - 1]) for item in action["depends_on"]],
+            )
+
+    return request_id, skipped
+
+
+# --- Running --------------------------------------------------------------
+
+
+class RunnerLock:
+    """Allow one runner. The system releases the lock even if we are killed."""
+
+    def __init__(self, seconds):
+        self.deadline = time.monotonic() + seconds
+        self.file = None
+
+    def __enter__(self):
+        self.file = RUNNER_LOCK_PATH.open("a")
+
+        while True:
+            try:
+                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                if time.monotonic() >= self.deadline:
+                    return False
+                time.sleep(0.2)
+
+    def __exit__(self, *_):
+        self.file.close()
+
+
+def recover_interrupted(db):
+    """Call only while holding RunnerLock: any running action was abandoned."""
+    with Transaction(db):
+        db.execute(
+            "UPDATE actions SET state = 'dead', reason = 'unknown', maybe_sent = 1, "
+            "error = 'Interrupted while Siri was in use', updated_at = ? "
+            "WHERE state = 'running'",
+            (time.time(),),
+        )
+        block_dependents(db)
+
+
+def next_action(db, request_ids):
+    marks = ",".join("?" * len(request_ids))
+    return db.execute(
+        f"""SELECT * FROM actions a
+            WHERE state = 'queued' AND request_id IN ({marks})
+            AND NOT EXISTS (
+                SELECT 1 FROM dependencies d
+                JOIN actions parent ON parent.id = d.depends_on
+                WHERE d.action_id = a.id AND parent.state != 'sent')
+            ORDER BY id LIMIT 1""",
+        request_ids,
+    ).fetchone()
+
+
+def execute(instruction, dry_run):
+    sibling = Path(__file__).resolve().parent / "siri-relay"
+    command = str(sibling) if sibling.exists() else "siri-relay"
+    env = {**os.environ, "SIRI_DRY_RUN": "1" if dry_run else "0"}
+
+    try:
+        result = subprocess.run(
+            [command, instruction],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as error:
+        return 1, "", str(error)
+
+    return result.returncode, result.stdout, result.stderr.strip()[-500:]
+
+
+def run_requests(db, request_ids, dry_run):
+    """Send runnable actions in order. Return the ids that were sent."""
+    if dry_run:
+        return run_locked(db, request_ids, dry_run)
+
+    with RunnerLock(min(RUNNER_LOCK_SECONDS, RUN_SECONDS)) as acquired:
+        if not acquired:
+            print("Another Siri Relay run is in progress.")
+            return []
+
+        recover_interrupted(db)
+        return run_locked(db, request_ids, dry_run)
+
+
+def run_locked(db, request_ids, dry_run):
+    # Count from the start of the process, because waiting for the user or for
+    # another run also uses up the caller's patience. Always try one action.
+    deadline = max(STARTED + RUN_SECONDS, time.monotonic() + 2)
+    sent = []
+
+    while time.monotonic() < deadline:
+        with Transaction(db):
+            action = next_action(db, request_ids)
+            if action is None:
+                break
+            # Saved before typing starts, so a crash can never look unsent.
+            set_state(db, action["id"], "running")
+
+        try:
+            code, output, error = execute(action["instruction"], dry_run)
+        except BaseException:
+            with Transaction(db):
+                mark_unknown(db, action["id"], "Interrupted while Siri was in use")
+            raise
+
+        if dry_run:
+            print(output, end="")
+
+        with Transaction(db):
+            if code == 0:
+                set_state(db, action["id"], "sent")
+                sent.append(action["id"])
+            elif code == EXIT_UI_BUSY:
+                set_state(db, action["id"], "queued")
+                count_busy_attempt(db, request_ids)
+                break
+            elif code == EXIT_NOT_READY:
+                set_state(db, action["id"], "queued")
+                fail_queued(db, request_ids, error)
+                break
+            elif code < 0 or code >= 128:
+                mark_unknown(db, action["id"], error or "Siri Relay was stopped")
+            else:
+                set_state(db, action["id"], "dead", "failed", error)
+
+            block_dependents(db)
+
+    return sent
+
+
+def mark_unknown(db, action_id, error):
+    set_state(db, action_id, "dead", "unknown", error)
+    db.execute("UPDATE actions SET maybe_sent = 1 WHERE id = ?", (action_id,))
+    block_dependents(db)
+
+
+def fail_queued(db, request_ids, error):
+    marks = ",".join("?" * len(request_ids))
+    db.execute(
+        f"UPDATE actions SET state = 'dead', reason = 'failed', error = ?, "
+        f"updated_at = ? WHERE state = 'queued' AND request_id IN ({marks})",
+        (error, time.time(), *request_ids),
+    )
+    block_dependents(db)
+
+
+def count_busy_attempt(db, request_ids):
+    marks = ",".join("?" * len(request_ids))
+    db.execute(
+        f"UPDATE actions SET attempts = attempts + 1 "
+        f"WHERE state = 'queued' AND request_id IN ({marks})",
+        request_ids,
+    )
+    db.execute(
+        "UPDATE actions SET state = 'dead', reason = 'failed', updated_at = ?, "
+        "error = 'Siri stayed busy' WHERE state = 'queued' AND attempts >= ?",
+        (time.time(), MAX_ATTEMPTS),
+    )
+    block_dependents(db)
+
+
+# --- User decisions -------------------------------------------------------
+
+
+def describe_state(action):
+    return f"{action['state']} ({action['reason']})" if action["reason"] else (
+        action["state"]
+    )
+
+
+def confirm(db, action):
+    if action["state"] != "waiting":
+        raise QueueError(f"#{action['id']} is {describe_state(action)}, not waiting.")
+
+    set_state(db, action["id"], "queued")
+
+
+def retry(db, action):
+    if action["state"] == "queued":
+        return  # Left over from an interrupted run; running it is enough.
+
+    if action["state"] != "dead":
+        raise QueueError(f"#{action['id']} is {describe_state(action)}, not dead.")
+
+    if action["reason"] == "blocked":
+        parents = db.execute(
+            """SELECT parent.id FROM dependencies d
+               JOIN actions parent ON parent.id = d.depends_on
+               WHERE d.action_id = ? AND parent.state = 'dead' ORDER BY 1""",
+            (action["id"],),
+        ).fetchall()
+        names = ", ".join(f"#{parent['id']}" for parent in parents)
+        raise QueueError(f"#{action['id']} is blocked. Retry {names} instead.")
+
+    revive(db, action)
+    revive_unblocked(db, action["request_id"])
+    show(action, "Retrying")
+
+
+def cancel(db, action):
+    if action["state"] not in ("queued", "waiting", "dead"):
+        raise QueueError(f"#{action['id']} is {describe_state(action)} already.")
+
+    # Actions that need this one could never run, so they go with it.
+    affected = db.execute(
+        """WITH RECURSIVE tree(id) AS (
+               VALUES (?)
+               UNION SELECT d.action_id FROM dependencies d
+               JOIN tree ON d.depends_on = tree.id)
+           SELECT a.* FROM actions a JOIN tree USING (id)
+           WHERE a.state IN ('queued', 'waiting', 'dead') ORDER BY a.id""",
+        (action["id"],),
+    ).fetchall()
+
+    for item in affected:
+        set_state(db, item["id"], "cancelled")
+        show(item, "Cancelled")
+
+
+def mark_sent(db, action):
+    if action["state"] not in ("waiting", "dead") or not action["maybe_sent"]:
+        raise QueueError(f"#{action['id']} is not an action with an unclear result.")
+
+    set_state(db, action["id"], "sent")
+    revive_unblocked(db, action["request_id"])
+    show(action, "Marked as sent")
+
+
+def parse_ids(arguments):
+    ids = [argument.lstrip("#") for argument in arguments]
+
+    if not ids or not all(re.fullmatch(r"[0-9]{1,15}", item) for item in ids):
+        raise QueueError("Give one or more numbers from the Siri queue.")
+
+    return sorted({int(item) for item in ids})
+
+
+def decide(db, change, arguments, dry_run):
+    # One transaction: either every number is valid or nothing changes.
+    with Transaction(db):
+        actions = []
+        for action_id in parse_ids(arguments):
+            # Read again each time; an earlier number may have changed this one.
+            action = get_action(db, action_id)
+            change(db, action)
+            actions.append(action)
+
+    if change is not cancel:
+        request_ids = sorted({action["request_id"] for action in actions})
+        sent = run_requests(db, request_ids, dry_run)
+        report(db, request_ids, sent, dry_run)
+
+
+# --- Approval dialog ------------------------------------------------------
+
+# Values arrive as arguments, so their text is never parsed as AppleScript.
+# The default button is the harmless one, in case the user is typing.
+DIALOG = """on run argv
+    activate
+    set answer to display dialog (item 1 of argv) with title "Siri Relay" ¬
+        buttons {item 2 of argv, "Not Now", item 3 of argv} ¬
+        default button "Not Now" with icon caution ¬
+        giving up after ((item 4 of argv) as integer)
+    if gave up of answer then return "No Answer"
+    return button returned of answer
+end run"""
+DIALOG_TEXT_LIMIT = 1500
+
+
+def ask_user(action):
+    """Return the button the user clicked. No model can answer this for them."""
+    if action["maybe_sent"]:
+        question = (
+            "This may already have happened. Check the app before sending it again."
+        )
+        left, right = "Already Done", "Send Again"
+    elif action["state"] == "dead":
+        question = f"This action {action['reason']}. Try it again?"
+        left, right = "Discard", "Try Again"
+    else:
+        question = "Send this to Siri?"
+        left, right = "Discard", "Send"
+
+    target = f" to {action['recipient']}" if action["recipient"] else ""
+    lines = [question, "", f"{action['type']}{target}"]
+
+    if action["message"]:
+        lines += ["", "Message:", action["message"]]
+
+    lines += ["", "Siri instruction:", action["instruction"]]
+    created = datetime.fromtimestamp(action["created_at"]).strftime("%b %-d at %H:%M")
+    text = "\n".join(lines)
+
+    if len(text) > DIALOG_TEXT_LIMIT:
+        text = (
+            text[:DIALOG_TEXT_LIMIT]
+            + "…\n\nTOO LONG TO SHOW IN FULL. Read the rest with: siri-relay-queue list"
+        )
+
+    text += f"\n\nRequested {created} (#{action['id']})"
+
+    result = subprocess.run(
+        ["osascript", "-", text, left, right, str(APPROVAL_SECONDS)],
+        input=DIALOG,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        raise QueueError(
+            f"Could not ask the user, so nothing was sent: {result.stderr.strip()}"
+        )
+
+    return result.stdout.strip()
+
+
+def approve(db, action_id, dry_run):
+    if dry_run:
+        print("Dry run: nothing is saved, so there is nothing to approve.")
+        return
+
+    action = get_action(db, action_id)
+
+    if action["state"] not in ("waiting", "dead"):
+        raise QueueError(f"#{action_id} is {describe_state(action)}, not waiting.")
+
+    if action["reason"] == "blocked":
+        retry(db, action)  # Explains which action to approve instead.
+
+    answer = ask_user(action)
+
+    if answer in ("Not Now", "No Answer"):
+        print(
+            f"The user did not approve #{action_id}, so nothing was sent. "
+            "Do not ask again unless they want you to."
+        )
+        return
+
+    with Transaction(db):
+        current = get_action(db, action_id)
+
+        if current["updated_at"] != action["updated_at"]:
+            raise QueueError(f"#{action_id} changed while the dialog was open.")
+
+        if answer == "Discard":
+            cancel(db, current)
+            return
+
+        if answer == "Already Done":
+            mark_sent(db, current)
+        elif answer in ("Send", "Send Again", "Try Again"):
+            if current["state"] == "dead":
+                retry(db, current)
+                current = get_action(db, action_id)
+            # The user has just seen the text and any warning.
+            if current["state"] == "waiting":
+                confirm(db, current)
+        else:
+            raise QueueError(f"Unexpected answer: {answer}")
+
+    sent = run_requests(db, [action["request_id"]], dry_run)
+    report(db, [action["request_id"]], sent, dry_run)
+
+
+# --- Output ---------------------------------------------------------------
+
+
+def indent(text):
+    return text.replace("\n", "\n      ")
+
+
+def show(action, label=None):
+    target = f" to {action['recipient']}" if action["recipient"] else ""
+    created = datetime.fromtimestamp(action["created_at"]).strftime("%b %-d %H:%M")
+    prefix = f"{label} " if label else "  "
+    print(f"{prefix}#{action['id']} {action['type']}{target} (created {created})")
+
+    if action["message"]:
+        print(f"      Message: {indent(action['message'])}")
+
+    print(f"      Siri instruction: {indent(action['instruction'])}")
+
+
+def show_waiting(actions, dry_run=False):
+    print("Would wait for confirmation:" if dry_run else "Waiting for confirmation:")
+
+    for action in actions:
+        show(action)
+        if action["maybe_sent"]:
+            print("      This may already have happened. Check the app first.")
+
+    if dry_run:
+        return
+
+    print(
+        "  Call request_approval with each number. The user decides in a dialog."
+        if IS_MCP
+        else "  Run /siri-confirm <number> to send, or /siri-cancel <number> to discard."
+    )
+
+
+def show_dead(actions):
+    print("Not sent, needs attention:")
+
+    for action in actions:
+        show(action)
+        detail = {
+            "failed": "Failed, probably before Siri received it.",
+            "unknown": "Interrupted. It may have happened, so check the app first.",
+            "blocked": "Blocked by an earlier action that was not sent.",
+            "expired": "Expired before it was sent.",
+        }[action["reason"]]
+        print(f"      {detail}")
+        if action["error"]:
+            print(f"      Error: {indent(action['error'])}")
+        if action["reason"] == "unknown" and not IS_MCP:
+            print(f"      If it did: siri-relay-queue mark-sent {action['id']}")
+
+    print(
+        "  Tell the user. If they want to retry or discard one, call "
+        "request_approval with its number."
+        if IS_MCP
+        else "  Run /siri-retry <number> to try again, or /siri-cancel <number>."
+    )
+
+
+def select(db, where, parameters=()):
+    return db.execute(
+        f"SELECT * FROM actions WHERE {where}", parameters
+    ).fetchall()
+
+
+def report(db, request_ids, sent, dry_run, skipped=()):
+    marks = ",".join("?" * len(request_ids))
+    in_scope = f"request_id IN ({marks}) AND state = ? ORDER BY id"
+
+    print(
+        f"DRY RUN: nothing was sent to Siri or saved. {len(sent)} action(s) "
+        "would have been sent."
+        if dry_run
+        else f"Sent {len(sent)} action(s) to Siri."
+    )
+
+    if skipped:
+        print(f"Skipped {len(skipped)} duplicate action(s).")
+
+    waiting = select(db, in_scope, (*request_ids, "waiting"))
+    dead = select(db, in_scope, (*request_ids, "dead"))
+    queued = select(db, in_scope, (*request_ids, "queued"))
+
+    if waiting:
+        show_waiting(waiting, dry_run)
+    if dead:
+        show_dead(dead)
+    if dry_run:
+        print("Tell the user that dry-run mode is on and that nothing happened.")
+        return
+
+    if next_action(db, request_ids):
+        print(f"{len(queued)} action(s) are still queued. To continue, run:")
+        for request_id in sorted({action["request_id"] for action in queued}):
+            print(
+                f"  continue_request with request {request_id}"
+                if IS_MCP
+                else f"  siri-relay-queue run {request_id}"
+            )
+    elif queued:
+        print(f"{len(queued)} action(s) will follow once the ones above are sent.")
+
+    earlier = db.execute(
+        f"SELECT COUNT(*) FROM actions "
+        f"WHERE state = 'dead' AND request_id NOT IN ({marks})",
+        request_ids,
+    ).fetchone()[0]
+
+    if earlier:
+        see = "Call list_queue" if IS_MCP else "Run /siri-queue"
+        print(f"{earlier} earlier action(s) need attention. {see} to see them.")
+
+
+def list_queue(db, dry_run):
+    if not dry_run:
+        # If no runner is active, anything still marked running was abandoned.
+        with RunnerLock(0) as acquired:
+            if acquired:
+                recover_interrupted(db)
+
+    active = select(db, "state IN ('running', 'queued') ORDER BY id")
+    waiting = select(db, "state = 'waiting' ORDER BY id")
+    dead = select(db, "state = 'dead' ORDER BY id")
+    recent = select(db, "state = 'sent' ORDER BY updated_at DESC, id DESC LIMIT 10")
+
+    if active:
+        print("Queued:")
+        for action in active:
+            show(action)
+            if IS_MCP and action["state"] == "queued":
+                print(f"      Request {action['request_id']}")
+        print(
+            "  If nothing is running, continue_request continues a request."
+            if IS_MCP
+            else "  If nothing is running, /siri-retry <number> continues."
+        )
+    if waiting:
+        show_waiting(waiting)
+    if dead:
+        show_dead(dead)
+    if recent:
+        print("Recently sent to Siri (not verified):")
+        for action in recent:
+            show(action)
+    if not (active or waiting or dead or recent):
+        print("The Siri queue is empty.")
+
+
+# --- Entry point ----------------------------------------------------------
+
+DECISIONS = {
+    "confirm": confirm,
+    "retry": retry,
+    "cancel": cancel,
+    "mark-sent": mark_sent,
+}
+
+
+def main(arguments):
+    command, rest = (arguments[0], arguments[1:]) if arguments else ("", [])
+    valid = (
+        (command in ("add", "run", "approve") and len(rest) == 1)
+        or (command == "list" and not rest)
+        or command in DECISIONS
+    )
+
+    if not valid:
+        raise QueueError(USAGE)
+
+    dry_run = is_dry_run()
+    db = open_store(dry_run)
+
+    with Transaction(db):
+        sweep(db)
+
+    if command == "add":
+        raw_plan = sys.stdin.read() if rest[0] == "-" else rest[0]
+        request_id, skipped = add_plan(db, raw_plan)
+        sent = run_requests(db, [request_id], dry_run)
+        report(db, [request_id], sent, dry_run, skipped)
+    elif command == "run":
+        request_id = parse_ids(rest)[0]
+        if not select(db, "request_id = ?", (request_id,)):
+            raise QueueError(f"There is no request {request_id}.")
+        sent = run_requests(db, [request_id], dry_run)
+        report(db, [request_id], sent, dry_run)
+    elif command == "approve":
+        approve(db, parse_ids(rest)[0], dry_run)
+    elif command == "list":
+        list_queue(db, dry_run)
+    else:
+        decide(db, DECISIONS[command], rest, dry_run)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except QueueError as error:
+        raise SystemExit(str(error))
+    except sqlite3.Error as error:
+        raise SystemExit(f"Could not use the Siri queue: {error}")

@@ -42,6 +42,18 @@ if [[ "$SIRI_DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
+# Exit code 78 means this Mac is not ready and nothing was typed.
+# siri-relay-queue stops the whole plan when it sees it.
+not_ready() {
+  echo "$1" >&2
+  exit 78
+}
+
+# Check the setting first, so that Spotlight does not flash open when Siri is off.
+if [[ "$(defaults read com.apple.assistant.support 'Assistant Enabled' 2>/dev/null)" != "1" ]]; then
+  not_ready "Siri is turned off, so nothing was typed. Turn it on in System Settings, then retry."
+fi
+
 # Prevent multiple requests from controlling the shared Siri UI at once.
 WAITED=0
 
@@ -53,7 +65,8 @@ while ! mkdir "$LOCK_DIR" 2>/dev/null; do
     echo "Timed out waiting for the previous Siri request." >&2
     echo "Remove this lock if no Siri process is running:" >&2
     echo "  $LOCK_DIR" >&2
-    exit 1
+    # Nothing was typed. siri-relay-queue relies on this code to retry safely.
+    exit 75
   fi
 done
 
@@ -65,20 +78,142 @@ trap cleanup EXIT INT TERM
 
 printf '%s' "$REQUEST" | pbcopy
 
-osascript - "$SIRI_OPEN_DELAY" "$SIRI_PASTE_DELAY" <<'APPLESCRIPT'
-on run argv
-    set openDelay to item 1 of argv as real
-    set pasteDelay to item 2 of argv as real
+# Only type while Siri's window is on screen. Otherwise the text and Return would
+# go to whatever app is in front. The script prints a reason if it could not start.
+problem="$(osascript -l JavaScript - "$SIRI_OPEN_DELAY" "$SIRI_PASTE_DELAY" <<'JXA'
+ObjC.import('CoreGraphics');
 
-    tell application "System Events"
-        keystroke space using command down
-        delay openDelay
-        keystroke "v" using command down
-        delay pasteDelay
-        key code 36
-    end tell
-end run
-APPLESCRIPT
+function siriWindows() {
+    const onScreenOnly = 1;
+    const list = $.CGWindowListCopyWindowInfo(onScreenOnly, 0);
+    const windows = ObjC.deepUnwrap(ObjC.castRefToObject(list)) || [];
+
+    // Siri's menu bar icon is also a window, so ignore small ones.
+    return windows.filter((item) =>
+        item.kCGWindowOwnerName === 'Siri' &&
+        item.kCGWindowBounds.Width >= 200 &&
+        item.kCGWindowBounds.Height >= 40);
+}
+
+function siriIsOpen() {
+    return siriWindows().length > 0;
+}
+
+function waitForSiri(open, seconds) {
+    for (let waited = 0; waited < seconds; waited += 0.1) {
+        if (siriIsOpen() === open) return true;
+        delay(0.1);
+    }
+    return siriIsOpen() === open;
+}
+
+// On macOS 27, Spotlight's window also belongs to "Siri". It opens instead of Siri
+// when Siri is off or set to Siri Classic. Only the placeholder text differs, so
+// compare it with Apple's own translations of Siri's placeholder.
+function siriPlaceholders() {
+    const path = '/System/Library/PrivateFrameworks/SpotlightUIInternal.framework' +
+        '/Versions/A/Resources/Localizable.loctable';
+    const table = ObjC.deepUnwrap($.NSDictionary.dictionaryWithContentsOfFile(path)) || {};
+
+    return Object.values(table)
+        .map((strings) => strings.SIRI_SEARCH_PLACEHOLDER)
+        .filter((text) => typeof text === 'string' && text !== '');
+}
+
+function textFieldPlaceholders(events) {
+    const placeholders = [];
+
+    siriWindows().forEach((item) => {
+        const process = events.processes.whose({ unixId: item.kCGWindowOwnerPID })[0];
+
+        process.windows().forEach((window) => {
+            window.entireContents().forEach((element) => {
+                if (['AXTextField', 'AXTextArea'].includes(element.role())) {
+                    placeholders.push(element.attributes.byName('AXPlaceholderValue').value());
+                }
+            });
+        });
+    });
+
+    return placeholders;
+}
+
+function waitForTextField(events, seconds) {
+    const deadline = Date.now() + seconds * 1000;
+
+    do {
+        try {
+            const placeholders = textFieldPlaceholders(events);
+            if (placeholders.length > 0) return placeholders;
+        } catch (error) {
+            // The window changed while it was being read, so read it again.
+        }
+        delay(0.2);
+    } while (Date.now() < deadline);
+
+    return [];
+}
+
+function openSiri(events, openDelay) {
+    const toggleSiri = () => events.keystroke(' ', { using: 'command down' });
+
+    // The shortcut closes Siri if the previous request is still showing.
+    if (siriIsOpen()) {
+        toggleSiri();
+        if (!waitForSiri(false, 3)) {
+            throw new Error('Siri was already open and did not close. Nothing was typed.');
+        }
+        delay(0.3);
+    }
+
+    toggleSiri();
+    delay(openDelay);
+
+    if (!waitForSiri(true, 4)) {
+        throw new Error('Siri did not open, so nothing was typed. ' +
+            'Check that Cmd+Space opens Siri, not Spotlight.');
+    }
+
+    const known = siriPlaceholders();
+    const found = waitForTextField(events, 4);
+
+    if (!found.some((text) => known.includes(text))) {
+        if (siriIsOpen()) toggleSiri();
+        throw new Error('Cmd+Space did not open Siri AI, so nothing was typed. ' +
+            'Turn on Siri AI in System Settings, then retry.');
+    }
+
+    if (!siriIsOpen()) {
+        throw new Error('Siri closed before anything was typed.');
+    }
+}
+
+function run(argv) {
+    const events = Application('System Events');
+
+    try {
+        openSiri(events, Number(argv[0]));
+    } catch (error) {
+        // Includes a missing Accessibility permission.
+        return error.message;
+    }
+
+    events.keystroke('v', { using: 'command down' });
+    delay(Number(argv[1]));
+
+    if (!siriIsOpen()) {
+        throw new Error('Siri closed before the request was submitted.');
+    }
+
+    events.keyCode(36);
+    return '';
+}
+JXA
+)"
+
+if [[ -n "$problem" ]]; then
+  not_ready "$problem"
+fi
 
 # Siri has no dependable public completion signal, so keep the shared
 # UI locked briefly before allowing the next native action.

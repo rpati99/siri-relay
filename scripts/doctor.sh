@@ -27,7 +27,13 @@ echo "Siri Relay Doctor"
 echo
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  pass "macOS detected"
+  macos_version="$(sw_vers -productVersion)"
+
+  if (( ${macos_version%%.*} >= 27 )); then
+    pass "macOS $macos_version"
+  else
+    warn "macOS $macos_version is untested; Siri Relay needs Cmd+Space to open Siri"
+  fi
 else
   fail "macOS is required"
 fi
@@ -41,15 +47,13 @@ for command in osascript pbcopy; do
 done
 
 if command -v opencode >/dev/null 2>&1; then
-  pass "OpenCode host found"
-else
-  fail "OpenCode is required"
+  pass "OpenCode found; /siri commands are available for it"
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-  pass "python3 found for the experimental iOS bridge"
+  pass "python3 found"
 else
-  warn "python3 missing; experimental iOS bridge will not work"
+  fail "python3 is required for the action queue"
 fi
 
 if [[ -f "$ROOT/.opencode/agents/siri.md" ]]; then
@@ -70,6 +74,24 @@ else
   fail "Repository Siri executor is missing or not executable"
 fi
 
+if [[ -x "$ROOT/scripts/siri-relay-queue" ]]; then
+  pass "Repository action queue is executable"
+else
+  fail "Repository action queue is missing or not executable"
+fi
+
+if [[ -x "$ROOT/scripts/siri-relay-mcp" ]]; then
+  pass "Repository MCP server is executable"
+else
+  fail "Repository MCP server is missing or not executable"
+fi
+
+if [[ -x "$BIN_HOME/siri-relay-mcp" ]]; then
+  pass "MCP server is installed: $BIN_HOME/siri-relay-mcp"
+else
+  warn "MCP server has not been installed yet"
+fi
+
 if command -v siri-relay >/dev/null 2>&1; then
   pass "Installed Siri executor is available through PATH"
 elif [[ -x "$BIN_HOME/siri-relay" ]]; then
@@ -78,16 +100,13 @@ else
   warn "Packaged Siri executor has not been installed yet"
 fi
 
-if [[ -f "$OPENCODE_HOME/agents/siri.md" ]]; then
-  pass "An installed Siri agent currently exists"
-else
-  warn "No installed Siri agent found"
-fi
-
-if [[ -f "$OPENCODE_HOME/commands/siri.md" ]]; then
-  pass "An installed /siri command currently exists"
-else
-  warn "No installed /siri command found"
+if command -v opencode >/dev/null 2>&1; then
+  if [[ -f "$OPENCODE_HOME/agents/siri.md" && \
+        -f "$OPENCODE_HOME/commands/siri.md" ]]; then
+    pass "OpenCode /siri command and agent are installed"
+  else
+    warn "OpenCode /siri command and agent are not installed"
+  fi
 fi
 
 if [[ -f "$DATA_HOME/.env" ]]; then
@@ -96,8 +115,23 @@ else
   warn "Runtime configuration will be created during installation"
 fi
 
-warn "Type to Siri must be enabled in macOS System Settings"
-warn "Your terminal must have Accessibility permission"
+if [[ "$(defaults read com.apple.assistant.support 'Assistant Enabled' 2>/dev/null)" == "1" ]]; then
+  pass "Siri is turned on"
+else
+  fail "Siri is turned off; turn it on in System Settings > Siri"
+fi
+
+accessibility="$(osascript -l JavaScript -e \
+  'ObjC.import("ApplicationServices"); $.AXIsProcessTrusted()' 2>/dev/null)"
+
+if [[ "$accessibility" == "true" ]]; then
+  pass "This app has Accessibility permission"
+else
+  fail "This app needs Accessibility permission in System Settings > Privacy & Security"
+fi
+
+warn "Run this from the app that runs your agent; each app needs its own permission"
+warn "Press Cmd+Space to check that it opens Siri, not Spotlight"
 
 echo
 
