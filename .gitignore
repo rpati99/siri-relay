@@ -16,9 +16,9 @@ runtime/
 context.json
 pending.json
 actions.jsonl
+queue.db*
 
 config.local.json
 capabilities.local.md
 
-ios/bridge/.env
-ios/bridge/*.log
+evals/results/

@@ -24,6 +24,8 @@ required_files=(
   "$ROOT/.opencode/commands/siri.md"
   "$ROOT/scripts/siri-relay-ask"
   "$ROOT/scripts/siri-relay"
+  "$ROOT/scripts/siri-relay-queue"
+  "$ROOT/scripts/siri-relay-mcp"
 )
 
 for file in "${required_files[@]}"; do
@@ -43,12 +45,14 @@ if [[ -f "$MANIFEST" && -f "$LAST_BACKUP_FILE" ]]; then
   fi
 fi
 
-mkdir -p \
-  "$OPENCODE_HOME/agents" \
-  "$OPENCODE_HOME/commands" \
-  "$BIN_HOME" \
-  "$DATA_HOME" \
-  "$BACKUP_HOME"
+# The /siri command is an extra for OpenCode. Claude Code and Codex use MCP only.
+INSTALL_OPENCODE=0
+
+if [[ -d "$OPENCODE_HOME" ]] || command -v opencode >/dev/null 2>&1; then
+  INSTALL_OPENCODE=1
+fi
+
+mkdir -p "$BIN_HOME" "$DATA_HOME" "$BACKUP_HOME"
 
 backup_file() {
   local existing="$1"
@@ -73,23 +77,18 @@ backup_file() {
   echo "Backed up: $existing"
 }
 
-backup_file \
-  "$OPENCODE_HOME/agents/siri.md" \
-  "opencode/agents/siri.md" \
-  "$ROOT/.opencode/agents/siri.md"
+destinations=()
 
-destinations=("$OPENCODE_HOME/agents/siri.md")
+if (( INSTALL_OPENCODE )); then
+  mkdir -p "$OPENCODE_HOME/agents" "$OPENCODE_HOME/commands"
 
-for command in "$ROOT"/.opencode/commands/*.md; do
-  [[ -f "$command" ]] || continue
+  for prompt in "$ROOT"/.opencode/agents/siri.md "$ROOT"/.opencode/commands/*.md; do
+    relative="${prompt#$ROOT/.opencode/}"
 
-  backup_file \
-    "$OPENCODE_HOME/commands/$(basename "$command")" \
-    "opencode/commands/$(basename "$command")" \
-    "$command"
-
-  destinations+=("$OPENCODE_HOME/commands/$(basename "$command")")
-done
+    backup_file "$OPENCODE_HOME/$relative" "opencode/$relative" "$prompt"
+    destinations+=("$OPENCODE_HOME/$relative")
+  done
+fi
 
 for executable in "$ROOT"/scripts/siri-relay*; do
   [[ -f "$executable" ]] || continue
@@ -117,17 +116,11 @@ printf '%s\n' "$BACKUP_HOME" > "$LAST_BACKUP_FILE"
 
 mv "$MANIFEST.tmp" "$MANIFEST"
 
-install -m 0644 \
-  "$ROOT/.opencode/agents/siri.md" \
-  "$OPENCODE_HOME/agents/siri.md"
-
-for command in "$ROOT"/.opencode/commands/*.md; do
-  [[ -f "$command" ]] || continue
-
-  destination="$OPENCODE_HOME/commands/$(basename "$command")"
-
-  install -m 0644 "$command" "$destination"
-done
+if (( INSTALL_OPENCODE )); then
+  for prompt in "$ROOT"/.opencode/agents/siri.md "$ROOT"/.opencode/commands/*.md; do
+    install -m 0644 "$prompt" "$OPENCODE_HOME/${prompt#$ROOT/.opencode/}"
+  done
+fi
 
 for executable in "$ROOT"/scripts/siri-relay*; do
   [[ -f "$executable" ]] || continue
@@ -148,9 +141,12 @@ fi
 echo
 echo "Siri Relay installed successfully."
 echo
-echo "Installed OpenCode commands and agent into:"
-echo "  $OPENCODE_HOME"
-echo
+if (( INSTALL_OPENCODE )); then
+  echo "Installed the OpenCode /siri commands and agent into:"
+  echo "  $OPENCODE_HOME"
+  echo
+fi
+
 echo "Installed executables into:"
 echo "  $BIN_HOME"
 echo
@@ -163,9 +159,13 @@ if [[ -d "$REPLACED_HOME" ]]; then
   echo "  $REPLACED_HOME"
 fi
 
+MCP_SERVER="$BIN_HOME/siri-relay-mcp"
+
 echo
-echo "Make sure this is in your PATH:"
-echo '  export PATH="$HOME/.local/bin:$PATH"'
+echo "Connect your coding agent. It uses the model you already have there:"
+echo "  Claude Code:  claude mcp add --scope user siri-relay -- $MCP_SERVER"
+echo "  Codex:        codex mcp add siri-relay -- $MCP_SERVER"
+echo "  OpenCode:     opencode mcp add --global siri-relay -- $MCP_SERVER"
 echo
-echo "Then run:"
-echo "  ./scripts/doctor.sh"
+# Problems here do not undo the install; the user can fix them afterwards.
+"$ROOT/scripts/doctor.sh" || echo "Fix the ✗ items above before using Siri Relay."

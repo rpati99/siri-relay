@@ -1,97 +1,137 @@
 # Siri Relay
 
-A reasoning and execution layer that adds native Siri workflows to OpenCode.
+Let your coding agent use Siri: calendar events, reminders, notes, timers,
+messages, and apps on your Mac.
 
-OpenCode handles intent resolution, calculations, dependency planning,
-routing, and serialized execution. Siri remains the native execution layer on
-the Apple device.
+Siri Relay plugs into Claude Code, Codex, or OpenCode. It has no model of its own,
+and needs no API key or model settings. Your agent plans, a local queue runs one action at a time, and
+Siri carries it out.
+
+## Quick start
+
+    git clone https://github.com/rpati99/siri-relay.git
+    cd siri-relay
+    ./scripts/install.sh
+
+Then connect your agent:
+
+| Agent | Command |
+| --- | --- |
+| Claude Code | `claude mcp add --scope user siri-relay -- ~/.local/bin/siri-relay-mcp` |
+| Codex | `codex mcp add siri-relay -- ~/.local/bin/siri-relay-mcp` |
+| OpenCode | `opencode mcp add --global siri-relay -- ~/.local/bin/siri-relay-mcp` |
+
+Restart the agent and ask in plain words:
+
+    Add lunch with Sam on Friday at 1 PM, and remind me an hour before.
 
 ## Status
 
-- macOS workflow: supported
-- OpenCode adapter: supported
-- iPhone Shortcut bridge: experimental
+- macOS 27 with Siri AI turned on: supported
+- Siri Classic: not supported, because Cmd+Space opens Spotlight
+- Earlier macOS versions: untested
+- Claude Code, Codex, and OpenCode: supported through MCP
+- OpenCode `/siri` commands: supported
+- Other agents: not supported
 - Verification helpers: optional
 
 ## How it works
 
 <pre>
-User request
+Your request
     ↓
-OpenCode adapter
-    ↓
-Intent resolution + context + calculations
-    ↓
-Dependency-ordered atomic actions
-    ↓
-Executor routing
-    ├── Type to Siri through AppleScript
-    ├── Apple Maps URL
-    ├── Local state helper
-    └── Experimental iPhone bridge
+Your coding agent and its model: plans exact, atomic actions
+    ↓  MCP
+Siri Relay queue: order, approval, duplicates, dead queue
+    ↓  one action at a time
+Type to Siri
     ↓
 Native Apple apps
 </pre>
 
 A compound request is not sent to Siri as one overloaded prompt.
 
-For example:
+For example, "add a review tomorrow at 2 PM for 40 minutes, remind me 15 minutes
+before, then text Sam" becomes:
 
-    create Calendar event
-        ↓
-    obtain transit duration
-        ↓
-    calculate departure time
-        ↓
-    calculate reminder time
-        ↓
-    create Reminder
+    1. calendar event from 2:00 PM to 2:40 PM    runs immediately
+    2. reminder at 1:45 PM                       runs immediately
+    3. message to Sam                            waits for your approval
 
-OpenCode carries request context and dependencies between steps. Siri receives
-one precise native action at a time.
+Siri does not return results, so an action cannot use another one's output. Live
+travel times, for example, are not available.
 
 ## Requirements
 
-- macOS
-- OpenCode
-- Siri enabled
-- Type to Siri enabled
-- Accessibility permission for the terminal application
-- Python 3 for the experimental iPhone bridge
+- macOS 27 with Siri AI turned on
+- Python 3
+- Claude Code, Codex, or OpenCode 2
+- Cmd+Space opening Siri rather than Spotlight
+- Accessibility permission for the app that runs your agent, such as your terminal
 
-## Installation
+Check your setup with `./scripts/doctor.sh`.
 
-Clone the repository:
+While an action runs, Siri Relay uses the keyboard for a few seconds and replaces
+your clipboard. It types only while Siri's window is open; if Siri does not open,
+the action fails and nothing is typed. If Siri is turned off or Spotlight opens
+instead, the whole plan stops and you can retry it later.
 
-    git clone https://github.com/YOUR_USERNAME/siri-relay.git
-    cd siri-relay
+## Which model should I use?
 
-Run the diagnostic check:
+Whichever your agent uses. Date arithmetic and splitting requests depend on it, so
+very small local models make more mistakes. The queue catches some of them, such as
+an event duration without an end time or a weekday that does not match its date, but
+not a wrong time or name.
 
-    ./scripts/doctor.sh
+## Approval
 
-Install the OpenCode commands, agent, and executables:
+Creating or changing events, reminders, and notes, opening things, timers, and
+similar safe actions run immediately. So do volume, brightness, and light or dark
+mode, but no other setting. Everything else waits, including sending,
+deleting, buying, posting, and security or privacy changes.
 
-    ./scripts/install.sh
+For a waiting action, your agent opens a macOS dialog with the exact text. Only
+your click sends it; replying "yes" to the agent does not.
 
-Add the executable directory to your shell path:
+The dialog guards against mistakes, not against a hostile agent. The model labels
+each action, so a mislabelled one could run, and an agent with unrestricted shell
+access can control your Mac without Siri Relay. Keep your agent's own permission
+prompts on.
 
-    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
-    source ~/.zshrc
+You can also manage the queue in a terminal:
 
-Run the diagnostic check again:
+    siri-relay-queue list
+    siri-relay-queue confirm 12
+    siri-relay-queue retry 12
+    siri-relay-queue cancel 12
 
-    ./scripts/doctor.sh
+Actions that could not be sent go to a dead queue instead of being lost:
 
-Restart OpenCode so it discovers the installed commands and agent.
+| Reason | What happened | Retrying |
+| --- | --- | --- |
+| failed | Siri automation reported an error | Runs it again |
+| unknown | Interrupted, so it may have happened | Asks for confirmation |
+| blocked | An action it depends on was not sent | Retry that action instead |
+| expired | Not sent within 24 hours | Asks for confirmation |
 
-## Usage
+Retrying a risky action, or one older than an hour, always asks again. If an
+unknown action did happen, record that with `siri-relay-queue mark-sent 12`.
+
+## OpenCode commands
+
+If you use OpenCode, the installer also adds a dedicated agent that can do nothing
+except plan Siri actions, with these commands:
 
     /siri create a reminder tomorrow at 9 AM called Review launch plan
+    /siri-queue            show what is queued, waiting, failed, and sent
+    /siri-confirm 12       send a waiting action
+    /siri-retry 12         try a failed action again
+    /siri-cancel 12        discard an action that was not sent
 
-You can also provide a compound workflow:
-
-    /siri create a calendar event tomorrow at 2 PM, calculate when I should leave based on transit time, and remind me 15 minutes before departure
+It uses your default OpenCode model. To choose another one just for Siri, add a
+line such as `model: provider/model-name` below `mode: primary` in
+`.opencode/agents/siri.md`, then run the installer again. Restart OpenCode after
+installing.
 
 ## Safe testing
 
@@ -102,6 +142,9 @@ Dry-run mode prints the final Siri instruction without opening Siri:
 Expected output:
 
     [DRY RUN] Create a reminder tomorrow at 9 AM called Package Test
+
+With `SIRI_DRY_RUN=1` in the runtime configuration, your agent sees what a whole
+plan would do, and nothing is sent or saved.
 
 ## Configuration
 
@@ -132,12 +175,13 @@ configured Siri settle period.
 Local state is stored outside the repository:
 
     ~/.local/share/siri-relay/
-    ├── context.json
-    ├── pending.json
-    ├── actions.jsonl
+    ├── queue.db
+    ├── queue-runner.lock
     └── siri-ui.lock
 
-These files are not committed to Git.
+These files are not committed to Git. `queue.db` contains the text of your
+actions and messages. Only your user account can read it, and finished actions
+are deleted after 30 days.
 
 ## Uninstall
 
@@ -151,25 +195,19 @@ restored from the generated backup.
 
 Runtime configuration and backups are preserved.
 
-## iPhone bridge
+## Evals
 
-The iPhone Shortcut and local Python bridge are experimental.
+50 requests measure how well an agent and its model plan Siri actions, without
+touching Siri. Each model ran them twice:
 
-The bridge requires OpenCode 2 and an `IPHONE_SIRI_TOKEN` environment variable.
-Never commit the real token or the local `.env` file.
+| | Correct plans | Typical time | Cost of 50 |
+| --- | --- | --- | --- |
+| Claude Haiku 5.5 in Claude Code | 49 and 49 of 50 | 3 s | $0.05 |
+| Qwen 3.5 9B (Q4), local, in OpenCode | 36 and 36 of 50 | 20 to 23 s | free |
 
-    export IPHONE_SIRI_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-    python3 ios/bridge/server.py
-
-It listens on `127.0.0.1:5050`, so only this Mac can reach it by default. To
-reach it from an iPhone, put a private HTTPS proxy such as Tailscale Serve in
-front of it. Setting `IOS_BRIDGE_HOST` to a network address also works, but
-sends the token and requests unencrypted. `IOS_BRIDGE_PORT` changes the port.
-
-The bridge runs OpenCode with an agent that has no tools, so a request can only
-produce text for Siri.
-
-See the `ios/` directory for the experimental implementation.
+The first run found a safety gap: Qwen labelled "Turn on Do Not Disturb" as a simple
+adjustment, so it ran without approval. In the second run it made the same mistake,
+and the queue held the action. See [evals/README.md](evals/README.md) for details.
 
 ## Security
 
@@ -191,16 +229,13 @@ Use dry-run mode before testing unfamiliar generated instructions.
     ├── doctor.sh
     ├── siri-relay
     ├── siri-relay-ask
-    ├── siri-relay-ledger
-    ├── siri-relay-log
     ├── siri-relay-maps
-    └── siri-relay-pending
+    ├── siri-relay-mcp
+    └── siri-relay-queue
 
     config/
+    evals/
     extras/
-    ios/
-    docs/
-    examples/
     tests/
 
 ## Known limitations
@@ -208,7 +243,6 @@ Use dry-run mode before testing unfamiliar generated instructions.
 - Siri does not provide a dependable public completion callback.
 - UI automation depends on macOS Accessibility permission.
 - Type to Siri timing may require local configuration adjustments.
-- The iPhone bridge is experimental.
 - Native action availability depends on Siri and the installed Apple apps.
 
 ## Disclaimer

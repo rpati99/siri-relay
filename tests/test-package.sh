@@ -31,11 +31,15 @@ required_files=(
   ".opencode/commands/siri.md"
   ".opencode/commands/siri-confirm.md"
   ".opencode/commands/siri-cancel.md"
+  ".opencode/commands/siri-retry.md"
+  ".opencode/commands/siri-queue.md"
   "scripts/install.sh"
   "scripts/uninstall.sh"
   "scripts/doctor.sh"
   "scripts/siri-relay-ask"
   "scripts/siri-relay"
+  "scripts/siri-relay-queue"
+  "scripts/siri-relay-mcp"
   "config/env.example"
   "README.md"
   "LICENSE"
@@ -54,34 +58,27 @@ grep -Fq 'from <start time> to <computed end time>' \
 grep -Fq 'Ignore it silently' .opencode/commands/siri.md ||
   fail "OpenCode command does not silently ignore UI echoes"
 
-grep -Fq 'do not count or report it as a skipped duplicate' \
-  .opencode/commands/siri.md ||
-  fail "OpenCode command can still misreport an echoed action as skipped"
-
-grep -Fq 'Freeze that original action list before the first tool call' \
-  .opencode/commands/siri.md ||
-  fail "OpenCode command does not freeze compound-request context"
-
-grep -Fq 'Execute the frozen actions sequentially' \
-  .opencode/commands/siri.md ||
-  fail "OpenCode command does not serialize compound-request actions"
-
 for file in .opencode/commands/siri.md .opencode/agents/siri.md; do
-  grep -Fq "siri-relay '<fully resolved Siri instruction>'" "$file" ||
-    fail "$file does not use the packaged executor with single quotes"
+  grep -Fxq "siri-relay-queue add - <<'PLAN'" "$file" ||
+    fail "$file does not submit the plan through a quoted heredoc"
 done
 
-if grep -RInE 'siri-relay(-ask)? "' .opencode/agents .opencode/commands; then
-  fail "A prompt double-quotes an instruction, which lets the shell expand it"
+if grep -RInE 'siri-relay[a-z-]*( [a-z-]+)? "' .opencode/agents .opencode/commands; then
+  fail "A prompt double-quotes text, which lets the shell expand it"
 fi
 
-grep -Fq '"*": deny' \
-  .opencode/agents/siri.md ||
-  fail "Siri agent can still request permission for unrelated shell commands"
+allowed_commands="$(grep -E '^ +".*": allow$' .opencode/agents/siri.md | sort)"
 
-grep -Fq '"siri-relay *": allow' \
-  .opencode/agents/siri.md ||
-  fail "Siri executor is not explicitly allowed"
+[[ "$allowed_commands" == '    "siri-relay-maps *": allow
+    "siri-relay-queue add *": allow
+    "siri-relay-queue run *": allow' ]] ||
+  fail "Siri agent permissions changed: $allowed_commands"
+
+# The first rule blocks other tools, including subagents, which would otherwise
+# have unrestricted shell access. The second blocks other shell commands.
+grep -A3 '^permission:$' .opencode/agents/siri.md | tr '\n' '|' |
+  grep -Fxq 'permission:|  "*": deny|  bash:|    "*": deny|' ||
+  fail "Siri agent can still use other tools or shell commands"
 
 if grep -RInE '\$[0-9]' .opencode/commands; then
   fail "OpenCode would replace a dollar amount in a command as an argument"
@@ -118,13 +115,19 @@ for file in scripts/* extras/verification/*; do
   esac
 done
 
-python3 -m py_compile ios/bridge/server.py tests/test_bridge.py
+python3 -m py_compile tests/test_queue.py tests/test_mcp.py tests/test_evals.py evals/run.py
+
+# The Siri script is embedded in zsh, so check it separately without running it.
+sed -n "/<<'JXA'\$/,/^JXA\$/p" scripts/siri-relay-ask | sed '1d;$d' > "$TEMP_ROOT/siri.js"
+[[ -s "$TEMP_ROOT/siri.js" ]] || fail "Siri script was not found"
+osacompile -l JavaScript -o "$TEMP_ROOT/siri.scpt" "$TEMP_ROOT/siri.js" ||
+  fail "Siri script does not compile"
 pass "Script syntax is valid"
 
 if grep -RInE \
   '/Users/|rdprajapati|icloud\.com|~/bin/|\$HOME/bin/|\.local/share/siri-agent|Bearer [A-Za-z0-9._-]{10,}' \
-  .opencode scripts ios config extras \
-  --exclude-dir='__pycache__'
+  .opencode scripts config extras evals \
+  --exclude-dir='__pycache__' --exclude-dir='results'
 then
   fail "Personal data, old paths, or possible secrets were found"
 fi
@@ -142,28 +145,6 @@ dry_run_output="$(
   fail "Repository dry-run failed"
 
 pass "Repository dry-run works"
-
-# Run the exact example from each prompt through both common shells.
-for file in .opencode/commands/siri.md .opencode/agents/siri.md; do
-  quoting_example="$(grep -F "siri-relay 'Create a reminder" "$file")" ||
-    fail "$file has no quoting example"
-
-  expected_output="[DRY RUN] Create a reminder tomorrow at 9 AM called Don't forget to pay Sam"
-
-  # OpenCode expands dollar-digit text in commands, so only the agent uses it.
-  if [[ "$file" == .opencode/agents/* ]]; then
-    expected_output+=' $50'
-  fi
-
-  for shell in bash zsh; do
-    quoted_output="$(SIRI_DRY_RUN=1 "$shell" -c "./scripts/$quoting_example")"
-
-    [[ "$quoted_output" == "$expected_output" ]] ||
-      fail "Quoting example in $file changed under $shell: $quoted_output"
-  done
-done
-
-pass "Documented quoting preserves dollar amounts and apostrophes"
 
 if ./scripts/siri-relay-ask >/dev/null 2>&1; then
   fail "Executor accepted an empty instruction"
@@ -209,7 +190,9 @@ cat >/dev/null
 [[ "${MOCK_OSASCRIPT_FAIL:-0}" != "1" ]]
 MOCK_EOF
 
-chmod +x "$MOCK_BIN/pbcopy" "$MOCK_BIN/osascript"
+printf '#!/bin/sh\necho 1\n' > "$MOCK_BIN/defaults"
+
+chmod +x "$MOCK_BIN/pbcopy" "$MOCK_BIN/osascript" "$MOCK_BIN/defaults"
 
 PATH="$MOCK_BIN:$PATH" \
 MOCK_CLIPBOARD="$TEMP_ROOT/clipboard" \
@@ -252,110 +235,20 @@ if PATH="$MOCK_BIN:$PATH" \
   ./scripts/siri-relay-ask "Expected lock timeout" >/dev/null 2>&1
 then
   fail "Executor ignored an occupied UI lock"
+else
+  [[ $? == 75 ]] || fail "Executor did not report a busy UI with exit code 75"
 fi
 
 pass "Mocked native execution, failure cleanup, and lock timeout work"
 
-python3 tests/test_bridge.py || fail "iPhone bridge checks failed"
-pass "iPhone bridge is local by default, authenticated, and tool-free"
+python3 tests/test_evals.py || fail "Eval checks failed"
+pass "Evals score plans correctly and cannot reach Siri"
 
-STATE_HOME="$TEMP_ROOT/state"
+python3 tests/test_queue.py || fail "Action queue checks failed"
+pass "Queue ordering, confirmation, dead queue, and prompt examples work"
 
-XDG_DATA_HOME="$STATE_HOME" \
-  ./scripts/siri-relay-ledger set \
-  '{"destination":"Apple Park","route_mode":"transit"}' \
-  >/dev/null
-
-XDG_DATA_HOME="$STATE_HOME" \
-  ./scripts/siri-relay-pending set \
-  '{"action":"message.send","instruction":"Test message"}' \
-  >/dev/null
-
-XDG_DATA_HOME="$STATE_HOME" \
-  ./scripts/siri-relay-log \
-  "success" \
-  "reminder.create" \
-  "Create a test reminder" \
-  '{"source":"package-test"}' \
-  >/dev/null
-
-[[ -f "$STATE_HOME/siri-relay/context.json" ]] ||
-  fail "Ledger state was not created"
-
-[[ -f "$STATE_HOME/siri-relay/pending.json" ]] ||
-  fail "Pending state was not created"
-
-[[ -f "$STATE_HOME/siri-relay/actions.jsonl" ]] ||
-  fail "Action log was not created"
-
-XDG_DATA_HOME="$STATE_HOME" \
-  ./scripts/siri-relay-ledger set \
-  '{"event":{"title":"Package Test"},"unknown":"ignored"}' \
-  >/dev/null
-
-ledger_json="$(
-  XDG_DATA_HOME="$STATE_HOME" ./scripts/siri-relay-ledger get
-)"
-
-python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-assert data["destination"] == "Apple Park"
-assert data["route_mode"] == "transit"
-assert data["event"]["title"] == "Package Test"
-assert "unknown" not in data
-assert data["updated_at"]
-' <<< "$ledger_json" || fail "Ledger did not preserve and merge context"
-
-if XDG_DATA_HOME="$STATE_HOME" \
-  ./scripts/siri-relay-ledger set 'not-json' >/dev/null 2>&1
-then
-  fail "Ledger accepted malformed JSON"
-fi
-
-pending_json="$(
-  XDG_DATA_HOME="$STATE_HOME" ./scripts/siri-relay-pending get
-)"
-
-python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-assert data["action"] == "message.send"
-assert data["instruction"] == "Test message"
-assert data["created_at"]
-' <<< "$pending_json" || fail "Pending action did not round-trip"
-
-XDG_DATA_HOME="$STATE_HOME" \
-  ./scripts/siri-relay-pending clear >/dev/null
-
-[[ "$(XDG_DATA_HOME="$STATE_HOME" ./scripts/siri-relay-pending get)" == \
-  "null" ]] || fail "Pending action did not clear"
-
-python3 -c '
-import json, sys
-lines = [json.loads(line) for line in open(sys.argv[1])]
-assert len(lines) == 1
-assert lines[0]["status"] == "success"
-assert lines[0]["action"] == "reminder.create"
-assert lines[0]["details"] == {"source": "package-test"}
-' "$STATE_HOME/siri-relay/actions.jsonl" ||
-  fail "Action log entry was malformed"
-
-XDG_DATA_HOME="$STATE_HOME" ./scripts/siri-relay-ledger clear >/dev/null
-
-cleared_ledger="$(
-  XDG_DATA_HOME="$STATE_HOME" ./scripts/siri-relay-ledger get
-)"
-
-python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-assert data["destination"] is None
-assert data["event"] is None
-assert data["updated_at"]
-' <<< "$cleared_ledger" || fail "Ledger did not clear context"
-
-pass "Runtime context merge, pending lifecycle, logging, and validation work"
+python3 tests/test_mcp.py || fail "MCP server checks failed"
+pass "MCP server works without a model and leaves approval to the user"
 
 TEST_HOME="$TEMP_ROOT/home"
 
@@ -475,7 +368,7 @@ XDG_DATA_HOME="$TEST_HOME/.local/share" \
 [[ ! -f "$TEST_HOME/.config/opencode/commands/siri-confirm.md" ]] ||
   fail "Packaged confirmation command remained after uninstall"
 
-[[ ! -f "$TEST_HOME/.local/bin/siri-relay-ledger" ]] ||
+[[ ! -f "$TEST_HOME/.local/bin/siri-relay-queue" ]] ||
   fail "Packaged helper remained after uninstall"
 
 pass "OpenCode-only install, dry-run, uninstall, and restoration work"
@@ -535,6 +428,37 @@ run_reinstall_script uninstall.sh
   fail "A fresh install reused the backup from an uninstalled release"
 
 pass "Reinstalling preserves the original files and user edits"
+
+# Someone who does not use OpenCode gets the MCP server and nothing else.
+MCP_HOME="$TEMP_ROOT/mcp-home"
+mkdir -p "$MCP_HOME"
+
+mcp_install_output="$(
+  env -u XDG_CONFIG_HOME -u XDG_DATA_HOME \
+    HOME="$MCP_HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin ./scripts/install.sh
+)"
+
+[[ ! -e "$MCP_HOME/.config" ]] ||
+  fail "Installer created OpenCode files for someone who does not use it"
+
+[[ -x "$MCP_HOME/.local/bin/siri-relay-mcp" ]] ||
+  fail "Installer did not install the MCP server"
+
+[[ "$mcp_install_output" == *"claude mcp add"*"$MCP_HOME/.local/bin/siri-relay-mcp"* ]] ||
+  fail "Installer did not explain how to connect an agent"
+
+env -u XDG_CONFIG_HOME -u XDG_DATA_HOME \
+  HOME="$MCP_HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin ./scripts/uninstall.sh >/dev/null
+
+for host in claude codex opencode; do
+  grep -Fq "$host mcp add" README.md && [[ "$mcp_install_output" == *"$host mcp add"* ]] ||
+    fail "Setup command for $host is missing from the README or installer"
+done
+
+[[ ! -e "$MCP_HOME/.local/bin/siri-relay-mcp" ]] ||
+  fail "MCP server remained after uninstall"
+
+pass "Install works without OpenCode"
 
 LEGACY_HOME="$TEMP_ROOT/legacy-home"
 LEGACY_DATA="$LEGACY_HOME/.local/share/siri-relay"
